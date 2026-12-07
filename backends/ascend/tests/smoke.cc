@@ -21,6 +21,7 @@
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/function.h"
 #include "infini_train/include/autograd/normalization.h"
+#include "infini_train/include/autograd/scatter_add.h"
 #include "infini_train/include/common/hook.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
@@ -690,6 +691,268 @@ void RejectInvalidExtrema(Device device, std::string_view mode) {
         LOG(FATAL) << "Unknown extrema smoke mode " << mode;
     }
     LOG(FATAL) << "Invalid extrema arguments were accepted " << mode;
+}
+
+ElementwiseTensor MakeGatherIndex(Device device, DataType dtype, const std::vector<int64_t> &shape,
+                                  std::span<const int64_t> values) {
+    auto index = std::make_shared<Tensor>(shape, dtype, device);
+    CHECK_EQ(index->NumElements(), values.size());
+    auto *runtime = infini_train::core::GetDeviceGuardImpl(device.type());
+    auto *stream = runtime->GetStream(device);
+    if (dtype == DataType::kINT32) {
+        std::vector<int32_t> narrow;
+        narrow.reserve(values.size());
+        for (int64_t value : values) {
+            CHECK_GE(value, std::numeric_limits<int32_t>::min());
+            CHECK_LE(value, std::numeric_limits<int32_t>::max());
+            narrow.push_back(static_cast<int32_t>(value));
+        }
+        runtime->MemcpyAsync(index->DataPtr(), narrow.data(), index->SizeInBytes(),
+                             infini_train::core::MemcpyKind::kH2D, stream);
+    } else {
+        CHECK(dtype == DataType::kINT64);
+        runtime->MemcpyAsync(index->DataPtr(), values.data(), index->SizeInBytes(),
+                             infini_train::core::MemcpyKind::kH2D, stream);
+    }
+    return index;
+}
+
+ElementwiseTensor DispatchGatherBackward(const ElementwiseTensor &dy, const ElementwiseTensor &index, int64_t dim,
+                                         const std::vector<int64_t> &input_dims) {
+    return infini_train::Dispatcher::Instance().Call<ElementwiseTensor>(
+        {dy->GetDevice().type(), "GatherBackward"}, dy, index, dim, input_dims);
+}
+
+std::vector<size_t> ReferenceGatherOffsets(std::span<const int64_t> index, const std::vector<int64_t> &index_shape,
+                                           const std::vector<int64_t> &target, size_t axis) {
+    std::vector<size_t> offsets(index.size());
+    for (size_t i = 0; i < index.size(); ++i) {
+        int64_t selected = index[i];
+        if (selected < 0) {
+            selected += target[axis];
+        }
+        selected = std::clamp(selected, int64_t{0}, target[axis] - 1);
+
+        size_t source_offset = i;
+        size_t stride = 1;
+        for (size_t d = target.size(); d-- > 0;) {
+            const auto coordinate = source_offset % index_shape[d];
+            source_offset /= index_shape[d];
+            offsets[i] += (d == axis ? selected : coordinate) * stride;
+            stride *= target[d];
+        }
+    }
+    return offsets;
+}
+
+std::vector<float> ReferenceScatterAdd(std::span<const size_t> offsets, std::span<const float> dy,
+                                       const std::vector<int64_t> &shape, DataType dtype) {
+    CHECK_EQ(offsets.size(), dy.size());
+    std::vector<double> sum(std::accumulate(shape.begin(), shape.end(), size_t{1}, std::multiplies<>{}));
+    for (size_t i = 0; i < dy.size(); ++i) {
+        sum.at(offsets[i]) += RoundElementwise(dy[i], dtype);
+    }
+    std::vector<float> output;
+    output.reserve(sum.size());
+    for (auto x : sum) {
+        output.push_back(RoundElementwise(static_cast<float>(x), dtype));
+    }
+    return output;
+}
+
+std::vector<float> ReferenceGather(std::span<const size_t> offsets, std::span<const float> input, DataType dtype) {
+    std::vector<float> output;
+    output.reserve(offsets.size());
+    for (auto offset : offsets) {
+        output.push_back(RoundElementwise(input[offset], dtype));
+    }
+    return output;
+}
+
+ElementwiseTensor ApplyScatterAdd(const ElementwiseTensor &values, const ElementwiseTensor &index, int64_t dim,
+                                  const std::vector<int64_t> &output_shape) {
+    return std::make_shared<infini_train::autograd::ScatterAdd>(dim, output_shape)->Apply({values, index}).at(0);
+}
+
+void CheckGatherBackward(Device device) {
+    const std::vector<int64_t> target{2, 4}, indices_shape{2, 3};
+    const std::array<int64_t, 6> ids{1, 1, -1, 0, 0, 2};
+    const std::array<float, 6> updates{2, 3, 5, -1, 4, 6};
+    const std::array<float, 8> exact{0, 5, 0, 5, 3, 0, 6, 0};
+    const std::array<int64_t, 4> clipped_ids{-5, -4, -1, 4};
+    const std::array<float, 4> clipped_updates{1, 2, 4, 8}, clipped_exact{3, 0, 0, 12};
+    auto *runtime = infini_train::core::GetDeviceGuardImpl(device.type());
+    auto *stream = runtime->GetStream(device);
+    for (auto index_dtype : {DataType::kINT32, DataType::kINT64}) {
+        const auto make_index = [&](const std::vector<int64_t> &shape, std::span<const int64_t> data) {
+            return MakeGatherIndex(device, index_dtype, shape, data);
+        };
+        std::cout << "INDEX " << infini_train::kDataTypeToDesc.at(index_dtype) << std::endl;
+        for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+            const auto make = [&](const std::vector<int64_t> &shape, std::span<const float> data) {
+                return MakeElementwiseTensor(device, dtype, shape, data);
+            };
+            const auto index = make_index(indices_shape, ids);
+            const auto delta = make(indices_shape, updates);
+            CheckElementwiseValues("GatherBackward exact repeated indices", DispatchGatherBackward(delta, index, -1, target),
+                                   device, dtype, target, exact, true, true);
+
+            const auto edge_index = make_index({4}, clipped_ids);
+            const auto edge_dy = make({4}, clipped_updates);
+            CheckElementwiseValues("GatherBackward clips signed indices", DispatchGatherBackward(edge_dy, edge_index, 0, {4}),
+                                   device, dtype, {4}, clipped_exact, true, true);
+            CheckElementwiseValues("ScatterAdd forward clips signed indices", ApplyScatterAdd(edge_dy, edge_index, 0, {4}),
+                                   device, dtype, {4}, clipped_exact, true, true);
+
+            const auto wide = index_dtype == DataType::kINT64;
+            const std::array<int64_t, 2> limits{wide ? std::numeric_limits<int64_t>::min()
+                                                   : std::numeric_limits<int32_t>::min(),
+                                                wide ? std::numeric_limits<int64_t>::max()
+                                                     : std::numeric_limits<int32_t>::max()};
+            const auto extreme_index = make_index({2}, limits);
+            const auto extreme_dy = make({2}, std::array<float, 2>{3, 5});
+            CheckElementwiseValues("integer limits clamp without overflow",
+                                   DispatchGatherBackward(extreme_dy, extreme_index, 0, {4}),
+                                   device, dtype, {4}, std::array<float, 4>{3, 0, 0, 5}, true, true);
+            for (const auto cap : {int64_t{0}, int64_t{4}}) {
+                const std::vector<int64_t> out_shape{2, cap};
+                const std::vector<float> zeros(2 * cap);
+                CheckElementwiseValues("empty index and seed",
+                                       DispatchGatherBackward(make({2, 0}, {}), make_index({2, 0}, {}), -1, out_shape),
+                                       device, dtype, out_shape, zeros, true, true);
+            }
+
+            // Non-last axis with more updates than target rows and a shorter non-gather axis.
+            const std::vector<int64_t> out_shape{3, 2}, src_shape{4, 1};
+            const std::array<int64_t, 4> graph_ids{1, -3, -1, 1};
+            const std::array<float, 4> values{2, -4, 5, 1};
+            const std::array<float, 6> dense{3, 4, -2, 6, 1, -3};
+            const auto addresses = ReferenceGatherOffsets(graph_ids, src_shape, out_shape, 0);
+            const auto dense_values = make(out_shape, dense)->RequiresGrad();
+            const auto sparse_values = make(src_shape, values)->RequiresGrad();
+            const auto scatter_reference = ReferenceScatterAdd(addresses, values, out_shape, dtype);
+            const auto gather_reference = ReferenceGather(addresses, dense, dtype);
+            const auto padded = make_index({5}, std::array<int64_t, 5>{999, 1, -3, -1, 1});
+            const auto graph_index = std::make_shared<Tensor>(*padded, infini_train::kDataTypeToSize.at(index_dtype),
+                                                              src_shape)->RequiresGrad();
+            const auto gather_seed = make(src_shape, values);
+            const auto scatter_seed = make(out_shape, dense);
+            for (bool gather : {true, false}) {
+                const auto forward = [&] {
+                    return gather ? dense_values->Gather(0, graph_index) : ApplyScatterAdd(sparse_values, graph_index, 0, out_shape);
+                };
+                const auto &forward_reference = gather ? gather_reference : scatter_reference;
+                const auto &output_shape = gather ? src_shape : out_shape;
+                auto output = forward();
+                CheckElementwiseValues(gather ? "Tensor::Gather forward" : "ScatterAdd forward", output,
+                                       device, dtype, output_shape, forward_reference, true);
+                const auto &seed = gather ? gather_seed : scatter_seed;
+                output->Backward(seed);
+                output.reset();
+                forward()->Backward(seed);
+                runtime->SynchronizeStream(stream);
+                const auto *op = gather ? "Gather" : "ScatterAdd";
+                const auto *precision = dtype == DataType::kFLOAT32 ? "FP32" : "BF16";
+                std::cout << "GRAPH_BEGIN " << precision << " " << infini_train::kDataTypeToDesc.at(index_dtype)
+                          << " " << op << std::endl;
+                forward()->Backward(seed);
+                std::cout << "GRAPH_END " << precision << " " << infini_train::kDataTypeToDesc.at(index_dtype)
+                          << " " << op << std::endl;
+
+                auto expected = gather ? scatter_reference : gather_reference;
+                for (float &value : expected) {
+                    value *= 3;
+                }
+                const auto &leaf = gather ? dense_values : sparse_values;
+                CheckElementwiseValues(op, leaf->grad(), device, dtype, leaf->Dims(), expected, true, true);
+                CHECK(!graph_index->grad()) << op << " must leave index gradient unset";
+            }
+        }
+    }
+}
+
+void MeasureGatherBackward(Device device) {
+    constexpr int warmups = 5, samples = 20;
+    constexpr size_t rows = 1024, updates_per_row = 1024, target_width = 4096;
+    const std::vector<int64_t> index_shape{rows, updates_per_row}, target{rows, target_width};
+    auto *runtime = infini_train::core::GetDeviceGuardImpl(device.type());
+    auto *stream = runtime->GetStream(device);
+    std::vector<int64_t> ids(rows * updates_per_row);
+    std::vector<float> updates(ids.size());
+    for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+        const auto *precision = dtype == DataType::kFLOAT32 ? "FP32" : "BF16";
+        for (auto index_dtype : {DataType::kINT32, DataType::kINT64}) {
+            const auto *id_type = index_dtype == DataType::kINT32 ? "INT32" : "INT64";
+            for (size_t destinations : {1024, 1, 4}) {
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    const size_t row = i / updates_per_row, column = i % updates_per_row;
+                    ids[i] = (row * 17 + (column % destinations) * 3) % target_width;
+                    updates[i] = destinations == 1 ? 1.0f : float(int((i * 11 + row) % 29) - 13) / 16;
+                }
+                const auto index = MakeGatherIndex(device, index_dtype, index_shape, ids);
+                const auto dy = MakeElementwiseTensor(device, dtype, index_shape, updates);
+                const auto peak = [&](const char *phase) {
+                    const auto [live, reserved] = runtime->GetMemPoolPeakMB(device);
+                    std::cout << "POOL " << precision << " " << id_type << " " << destinations << " " << phase
+                              << " live_mib=" << live << " reserved_mib=" << reserved << std::endl;
+                };
+                runtime->SynchronizeStream(stream);
+                runtime->ResetMemPoolHighWatermarks(device);
+                peak("input_baseline");
+                std::cout << "BEGIN " << precision << " " << id_type << " " << destinations << " warmup" << std::endl;
+                for (int i = 0; i < warmups; ++i) {
+                    const auto output = DispatchGatherBackward(dy, index, 1, target);
+                    runtime->SynchronizeStream(stream);
+                }
+                peak("warmup");
+                runtime->SynchronizeStream(stream);
+                runtime->ResetMemPoolHighWatermarks(device);
+                peak("steady_baseline");
+                std::cout << "BEGIN " << precision << " " << id_type << " " << destinations << " steady" << std::endl;
+                std::array<double, samples> elapsed{};
+                ElementwiseTensor output;
+                for (int i = 0; i < samples; ++i) {
+                    const auto start = std::chrono::steady_clock::now();
+                    auto result = DispatchGatherBackward(dy, index, 1, target);
+                    runtime->SynchronizeStream(stream);
+                    elapsed[i] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+                    if (i == samples - 1) {
+                        output = std::move(result);
+                    }
+                }
+                peak("steady");
+                std::ranges::sort(elapsed);
+                std::cout << "BENCH " << precision << " " << id_type << " targets_per_row=" << destinations
+                          << " updates_per_target=" << updates_per_row / destinations << " output_bytes=" << output->SizeInBytes()
+                          << " median_us=" << (elapsed[samples / 2 - 1] + elapsed[samples / 2]) / 2
+                          << " p95_us=" << elapsed[18] << " warmups=" << warmups << " samples=" << samples << std::endl;
+                const auto addresses = ReferenceGatherOffsets(ids, index_shape, target, 1);
+                const auto expected = ReferenceScatterAdd(addresses, updates, target, dtype);
+                CheckElementwiseValues("training-scale GatherBackward", output, device, dtype, target, expected, true, true);
+            }
+        }
+    }
+}
+
+void RejectInvalidGather(Device device, std::string_view mode) {
+    const auto tensor = [&](const std::vector<int64_t> &shape, DataType type) {
+        return std::make_shared<Tensor>(shape, type, device);
+    };
+    const auto dy = tensor({1, 2}, mode == "--gather-bad-dtype" ? DataType::kFLOAT16 : DataType::kFLOAT32);
+    const auto index = tensor(mode == "--gather-bad-shape" ? std::vector<int64_t>{1, 1} : std::vector<int64_t>{1, 2},
+                              mode == "--gather-bad-index" ? DataType::kFLOAT32 : DataType::kINT64);
+    if (mode == "--gather-bad-axis") {
+        DispatchGatherBackward(dy, index, -3, {1, 4});
+    } else if (mode == "--gather-empty-axis") {
+        DispatchGatherBackward(dy, index, 1, {1, 0});
+    } else if (mode == "--gather-bad-non-gather") {
+        DispatchGatherBackward(dy, index, 0, {1, 1});
+    } else if (mode == "--gather-bad-index" || mode == "--gather-bad-shape" || mode == "--gather-bad-dtype") {
+        DispatchGatherBackward(dy, index, 1, {1, 4});
+    } else {
+        LOG(FATAL) << "Unknown Gather smoke mode " << mode;
+    }
+    LOG(FATAL) << "Invalid GatherBackward arguments were accepted " << mode;
 }
 
 void CheckGradientAccumulationAndSgd(infini_train::Device device) {
@@ -1830,6 +2093,21 @@ int main(int argc, char **argv) {
         CheckTensorAndSequenceParallel(*type);
         return 0;
     }
+    if (argc == 2 && std::string_view(argv[1]).starts_with("--gather-")) {
+        const std::string_view mode(argv[1]);
+        auto *runtime = infini_train::core::GetDeviceGuardImpl(*type);
+        CHECK_EQ(runtime->DeviceCount(), 1) << "Set ASCEND_RT_VISIBLE_DEVICES to one idle physical NPU";
+        const Device device(*type, 0);
+        infini_train::core::DeviceGuard guard(device);
+        if (mode == "--gather-backward") {
+            CheckGatherBackward(device);
+        } else if (mode == "--gather-backward-bench") {
+            MeasureGatherBackward(device);
+        } else {
+            RejectInvalidGather(device, mode);
+        }
+        return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]).starts_with("--extrema")) {
         const std::string_view mode(argv[1]);
         auto *runtime = infini_train::core::GetDeviceGuardImpl(*type);
@@ -1880,7 +2158,8 @@ int main(int argc, char **argv) {
     CHECK_EQ(argc, 1)
         << "Usage: ascend_smoke [--ccl|--ccl-multiprocess|--p2p|--tp|"
            "--elementwise-backward[-bench|-bad-broadcast|-bad-dtype|-mixed-leaf]|"
-           "--extrema[-bench|-bad-axis|-rank-zero|-empty-axis|-bad-dtype|-bad-gradient]]";
+           "--extrema[-bench|-bad-axis|-rank-zero|-empty-axis|-bad-dtype|-bad-gradient]|"
+           "--gather-backward[-bench]|--gather-{bad-axis,bad-shape,bad-non-gather,bad-index,bad-dtype,empty-axis}]";
 
     auto *impl = infini_train::core::GetDeviceGuardImpl(*type);
     CHECK_EQ(impl->DeviceCount(), 1) << "Set ASCEND_RT_VISIBLE_DEVICES to one idle physical NPU";

@@ -3,14 +3,21 @@
 #include <memory>
 #include <vector>
 
+#include "aclnnop/aclnn_add.h"
 #include "aclnnop/aclnn_cast.h"
+#include "aclnnop/aclnn_clamp.h"
 #include "aclnnop/aclnn_cross_entropy_loss.h"
 #include "aclnnop/aclnn_cross_entropy_loss_grad.h"
+#include "aclnnop/aclnn_fill_scalar.h"
 #include "aclnnop/aclnn_gather.h"
 #include "aclnnop/aclnn_logsoftmax.h"
+#include "aclnnop/aclnn_lt_scalar.h"
+#include "aclnnop/aclnn_s_where.h"
 #include "aclnnop/aclnn_scatter.h"
+#include "aclnnop/aclnn_zero.h"
 
 #include "infini_train/include/dispatcher.h"
+
 #include "kernels/aclnn_utils.h"
 
 namespace infini_train::kernels::ascend {
@@ -155,6 +162,138 @@ std::shared_ptr<Tensor> GatherForward(const std::shared_ptr<Tensor> &input, cons
     return result;
 }
 
+AclScalar DescribeGatherIndexScalar(int64_t value, DataType dtype) {
+    AclScalar scalar(nullptr, aclDestroyScalar);
+    if (dtype == DataType::kINT32) {
+        CHECK_GE(value, std::numeric_limits<int32_t>::min());
+        CHECK_LE(value, std::numeric_limits<int32_t>::max());
+        auto narrow = static_cast<int32_t>(value);
+        scalar.reset(aclCreateScalar(&narrow, ACL_INT32));
+    } else {
+        scalar.reset(aclCreateScalar(&value, ACL_INT64));
+    }
+    CHECK(scalar != nullptr) << aclGetRecentErrMsg();
+    return scalar;
+}
+
+void FillGatherIndexScalar(Tensor &tensor, const aclScalar *value) {
+    auto desc = DescribeContiguousTensor(tensor);
+    RunOperator(tensor.GetDevice(),
+                [&](uint64_t *size, aclOpExecutor **executor) {
+                    return aclnnInplaceFillScalarGetWorkspaceSize(desc.get(), value, size, executor);
+                },
+                aclnnInplaceFillScalar);
+}
+
+std::shared_ptr<Tensor> NormalizeGatherIndices(const std::shared_ptr<Tensor> &index, int64_t axis_size) {
+    const auto device = index->GetDevice();
+    const auto &shape = index->Dims();
+    const auto dtype = axis_size > std::numeric_limits<int32_t>::max() ? DataType::kINT64 : index->Dtype();
+    auto source = CastIfNeeded(index, dtype);
+    auto normalized = std::make_shared<Tensor>(shape, dtype, device);
+    auto src = DescribeContiguousTensor(*source);
+    auto ids = DescribeContiguousTensor(*normalized);
+    const auto lower = DescribeGatherIndexScalar(-axis_size, dtype);
+    const auto upper = DescribeGatherIndexScalar(axis_size - 1, dtype);
+    RunOperator(device,
+                [&](uint64_t *size, aclOpExecutor **executor) {
+                    return aclnnClampGetWorkspaceSize(src.get(), lower.get(), upper.get(), ids.get(), size, executor);
+                },
+                aclnnClamp);
+
+    // Clamp first, then add D only where the index is negative. Nonnegative
+    // indices receive a zero addend, which also avoids integer overflow.
+    Tensor negative(shape, DataType::kBOOL, device);
+    auto mask = DescribeContiguousTensor(negative);
+    const auto zero_value = DescribeGatherIndexScalar(0, dtype);
+    RunOperator(device,
+                [&](uint64_t *size, aclOpExecutor **executor) {
+                    return aclnnLtScalarGetWorkspaceSize(ids.get(), zero_value.get(), mask.get(), size, executor);
+                },
+                aclnnLtScalar);
+
+    Tensor zero({1}, dtype, device);
+    Tensor extent({1}, dtype, device);
+    FillGatherIndexScalar(zero, zero_value.get());
+    const auto axis_value = DescribeGatherIndexScalar(axis_size, dtype);
+    FillGatherIndexScalar(extent, axis_value.get());
+
+    Tensor addend(shape, dtype, device);
+    auto zeros = DescribeContiguousTensor(zero);
+    auto extents = DescribeContiguousTensor(extent);
+    auto offsets = DescribeContiguousTensor(addend);
+    RunOperator(device,
+                [&](uint64_t *size, aclOpExecutor **executor) {
+                    return aclnnSWhereGetWorkspaceSize(mask.get(), extents.get(), zeros.get(), offsets.get(), size,
+                                                       executor);
+                },
+                aclnnSWhere);
+    const auto one = DescribeGatherIndexScalar(1, dtype);
+    RunOperator(device,
+                [&](uint64_t *size, aclOpExecutor **executor) {
+                    return aclnnInplaceAddGetWorkspaceSize(ids.get(), offsets.get(), one.get(), size, executor);
+                },
+                aclnnInplaceAdd);
+    return normalized;
+}
+
+std::shared_ptr<Tensor> GatherBackward(const std::shared_ptr<Tensor> &dy, const std::shared_ptr<Tensor> &index,
+                                      int64_t dim, const std::vector<int64_t> &input_dims) {
+    const auto device = dy->GetDevice();
+    CHECK(index->GetDevice() == device) << "GatherBackward requires dy and index on the same device";
+    const auto &shape = index->Dims();
+    CHECK(dy->Dims() == shape) << "GatherBackward requires matching dy and index shapes";
+    CHECK_EQ(input_dims.size(), shape.size()) << "GatherBackward requires target and index with equal rank";
+    const auto dtype = dy->Dtype();
+    CHECK(dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16)
+        << "GatherBackward received " << kDataTypeToDesc.at(dtype) << ", Ascend supports FP32 and BF16";
+    CHECK(index->Dtype() == DataType::kINT32 || index->Dtype() == DataType::kINT64)
+        << "GatherBackward index dtype " << kDataTypeToDesc.at(index->Dtype()) << ", Ascend supports INT32 and INT64";
+
+    const auto rank = static_cast<int64_t>(input_dims.size());
+    const auto axis = dim < 0 ? dim + rank : dim;
+    CHECK_GE(axis, 0) << "GatherBackward axis out of range";
+    CHECK_LT(axis, rank) << "GatherBackward axis out of range";
+    for (int64_t d = 0; d < rank; ++d) {
+        CHECK_GE(input_dims[d], 0) << "GatherBackward target dimensions must be nonnegative";
+        if (d != axis) {
+            CHECK_LE(shape[d], input_dims[d]) << "GatherBackward index exceeds target on non-gather axis " << d;
+        }
+    }
+    const bool empty = index->NumElements() == 0;
+    CHECK(empty || input_dims[axis] > 0) << "GatherBackward cannot index an empty target axis";
+
+    core::DeviceGuard guard(device);
+    // Accumulate in FP32 and round once at the end, even for BF16 seeds.
+    auto dx = std::make_shared<Tensor>(input_dims, empty ? dtype : DataType::kFLOAT32, device);
+    if (dx->NumElements() == 0) {
+        return dx;
+    }
+    auto output = DescribeContiguousTensor(*dx);
+    RunOperator(device,
+                [&](uint64_t *size, aclOpExecutor **executor) {
+                    return aclnnInplaceZeroGetWorkspaceSize(output.get(), size, executor);
+                },
+                aclnnInplaceZero);
+    if (empty) {
+        return dx;
+    }
+
+    const auto normalized = NormalizeGatherIndices(index, input_dims[axis]);
+    // Cast the values without also converting any gradient owned by a ScatterAdd leaf.
+    const auto updates = dtype == DataType::kFLOAT32 ? dy : CastIfNeeded(dy->Detach(), DataType::kFLOAT32);
+    auto ids = DescribeContiguousTensor(*normalized);
+    auto source = DescribeContiguousTensor(*updates);
+    constexpr int64_t kScatterAdd = 1;
+    RunOperator(device,
+                [&](uint64_t *size, aclOpExecutor **executor) {
+                    return aclnnInplaceScatterGetWorkspaceSize(output.get(), axis, ids.get(), source.get(),
+                                                               kScatterAdd, size, executor);
+                },
+                aclnnInplaceScatter);
+    return CastIfNeeded(dx, dtype);
+}
+
 std::shared_ptr<Tensor> VocabParallelCrossEntropyBackward(const std::shared_ptr<Tensor> &grad_output,
                                                          const std::shared_ptr<Tensor> &softmax_local,
                                                          const std::shared_ptr<Tensor> &target_mask,
@@ -202,6 +341,7 @@ std::shared_ptr<Tensor> VocabParallelCrossEntropyBackward(const std::shared_ptr<
 }
 
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, GatherForward, GatherForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, GatherBackward, GatherBackward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, VocabParallelCrossEntropyBackward, VocabParallelCrossEntropyBackward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, CrossEntropyForward, CrossEntropyForward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, CrossEntropyBackward, CrossEntropyBackward)
