@@ -4,9 +4,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <span>
 #include <string>
 #include <string_view>
@@ -408,6 +410,286 @@ void MeasureElementwiseBackward(Device device) {
             }
         }
     }
+}
+
+std::vector<int64_t> ExtremaOutputShape(std::vector<int64_t> shape, size_t axis, bool keep_dim) {
+    shape.erase(shape.begin() + axis);
+    if (keep_dim) {
+        shape.insert(shape.begin() + axis, 1);
+    }
+    return shape;
+}
+
+size_t ExtremaStride(const std::vector<int64_t> &shape, size_t axis) {
+    return std::accumulate(shape.begin() + axis + 1, shape.end(), size_t{1}, std::multiplies<>{});
+}
+
+std::vector<float> ReferenceExtrema(std::span<const float> values, const std::vector<int64_t> &shape, size_t axis,
+                                    bool maximum, DataType dtype) {
+    const size_t stride = ExtremaStride(shape, axis);
+    const size_t width = shape[axis];
+    const float identity = maximum ? -std::numeric_limits<float>::infinity() : std::numeric_limits<float>::infinity();
+    std::vector<float> reduced(values.size() / width, identity);
+    for (size_t i = 0; i < values.size(); ++i) {
+        const size_t slice = i / (width * stride) * stride + i % stride;
+        const float value = RoundElementwise(values[i], dtype);
+        reduced[slice] = maximum ? std::max(reduced[slice], value) : std::min(reduced[slice], value);
+    }
+    return reduced;
+}
+
+std::vector<float> ReferenceExtremaBackward(std::span<const float> values, std::span<const float> reduced,
+                                            std::span<const float> dy, const std::vector<int64_t> &shape, size_t axis,
+                                            DataType dtype, DataType grad_dtype) {
+    const size_t stride = ExtremaStride(shape, axis);
+    const size_t width = shape[axis];
+    std::vector<float> grad(values.size());
+    for (size_t i = 0; i < values.size(); ++i) {
+        const size_t slice = i / (width * stride) * stride + i % stride;
+        if (RoundElementwise(values[i], dtype) == reduced[slice]) {
+            grad[i] = RoundElementwise(dy[slice], grad_dtype);
+        }
+    }
+    return grad;
+}
+
+ElementwiseTensor DispatchExtremaForward(const ElementwiseTensor &input, int64_t axis, bool keep_dim, bool maximum) {
+    return infini_train::Dispatcher::Instance().Call<ElementwiseTensor>(
+        {input->GetDevice().type(), maximum ? "MaxForward" : "MinForward"}, input, axis, keep_dim);
+}
+
+ElementwiseTensor DispatchExtremaBackward(const ElementwiseTensor &dy, const ElementwiseTensor &input,
+                                          const ElementwiseTensor &reduced, int64_t axis, bool keep_dim, bool maximum) {
+    return infini_train::Dispatcher::Instance().Call<ElementwiseTensor>(
+        {input->GetDevice().type(), maximum ? "MaxBackward" : "MinBackward"}, dy, input, reduced, axis, keep_dim);
+}
+
+void CheckExtremaBackward(Device device) {
+    const std::vector<int64_t> fixed_shape{2, 3};
+    const std::array<float, 6> fixed{2, 2, -1, 4, 0, 0};
+    const std::array<float, 2> seed{3, -2};
+    const std::array<float, 6> max_grad{3, 3, 0, -2, 0, 0}, min_grad{0, 0, 3, 0, -2, -2};
+    const std::array<float, 2> max_values{2, 4}, min_values{-1, 0};
+    const float inf = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    auto *runtime = infini_train::core::GetDeviceGuardImpl(device.type());
+    auto *stream = runtime->GetStream(device);
+    for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+        const auto make = [&](const std::vector<int64_t> &shape, std::span<const float> data) {
+            return MakeElementwiseTensor(device, dtype, shape, data);
+        };
+        for (bool keep_dim : {false, true}) {
+            const auto shape = ExtremaOutputShape(fixed_shape, 1, keep_dim);
+            const auto x = make(fixed_shape, fixed);
+            const auto dy = make(shape, seed);
+            const auto fp32_dy = MakeElementwiseTensor(device, DataType::kFLOAT32, shape, seed);
+            for (bool maximum : {true, false}) {
+                const auto reduced = DispatchExtremaForward(x, -1, keep_dim, maximum);
+                const auto *forward_name = maximum ? "MaxForward fixed" : "MinForward fixed";
+                const auto *backward_name = maximum ? "MaxBackward exact ties" : "MinBackward exact ties";
+                const auto &expected = maximum ? max_grad : min_grad;
+                CheckElementwiseValues(forward_name, reduced, device, dtype, shape, maximum ? max_values : min_values, true);
+                CheckElementwiseValues(backward_name, DispatchExtremaBackward(dy, x, reduced, -1, keep_dim, maximum),
+                                       device, dtype, fixed_shape, expected, true, true);
+                CheckElementwiseValues("FP32 dy and saved extrema",
+                                       DispatchExtremaBackward(fp32_dy, x, reduced, -1, keep_dim, maximum),
+                                       device, DataType::kFLOAT32, fixed_shape, expected, true, true);
+            }
+        }
+
+        const auto check_graph = [&](const char *label, const ElementwiseTensor &input, std::span<const float> values,
+                                     int64_t dim, bool keep_dim, std::span<const float> upstream,
+                                     bool check_accumulation = false) {
+            const auto &shape = input->Dims();
+            const size_t axis = dim < 0 ? dim + static_cast<int64_t>(shape.size()) : dim;
+            const auto output_shape = ExtremaOutputShape(shape, axis, keep_dim);
+            CHECK(input->RequiresGrad());
+            auto dy = make(output_shape, upstream);
+            for (bool maximum : {true, false}) {
+                const auto ref = ReferenceExtrema(values, shape, axis, maximum, dtype);
+                const auto ref_grad = ReferenceExtremaBackward(values, ref, upstream, shape, axis, dtype, dtype);
+                const auto forward = [&] { return maximum ? input->Max(dim, keep_dim) : input->Min(dim, keep_dim); };
+                auto reduced = forward();
+                CheckElementwiseValues(label, reduced, device, dtype, output_shape, ref, true);
+                reduced->Backward(dy);
+                reduced.reset();
+                CheckElementwiseValues(label, input->grad(), device, dtype, shape, ref_grad, true, true);
+                if (check_accumulation) {
+                    forward()->Backward(dy);
+                    runtime->SynchronizeStream(stream);
+                    const auto *op = maximum ? "Max" : "Min";
+                    std::cout << "GRAPH_BEGIN " << infini_train::kDataTypeToDesc.at(dtype) << " " << op << std::endl;
+                    forward()->Backward(dy);
+                    std::cout << "GRAPH_END " << infini_train::kDataTypeToDesc.at(dtype) << " " << op << std::endl;
+                    auto expected = ref_grad;
+                    for (float &value : expected) {
+                        value *= 3;
+                    }
+                    CheckElementwiseValues("Max/Min leaf gradient accumulation", input->grad(), device, dtype, shape,
+                                           expected, true, true);
+                }
+                input->ZeroGrad(true);
+            }
+        };
+        check_graph("Max/Min autograd last axis", make(fixed_shape, fixed), fixed, -1, false, seed, /*check_accumulation=*/true);
+        check_graph("Max/Min autograd first axis", make(fixed_shape, fixed), fixed, 0, true,
+                    std::array<float, 3>{2, -3, 5});
+        const std::array<float, 12> middle{1, 2, 1, -1, 1, 4, 0, -2, 3, -2, 3, 1};
+        check_graph("Max/Min middle axis", make({2, 3, 2}, middle), middle, -2, false,
+                    std::array<float, 4>{2, -3, 5, -7});
+        check_graph("Max/Min axis length one", make({2, 1, 3}, fixed), fixed, 1, true,
+                    std::array<float, 6>{1, -2, 3, -4, 5, -6});
+        check_graph("Max/Min scalar result", make({3}, std::span(fixed).first(3)), std::span(fixed).first(3), 0,
+                    false, std::span(seed).first(1));
+        check_graph("Max/Min non-reduced empty axis", make({3, 0, 2}, {}), {}, 0, false, {});
+        const std::array<float, 9> zeros_and_ties{99, 0, -0.0f, 0, -0.0f, -3, -3, -3, -3};
+        auto offset_storage = make({9}, zeros_and_ties);
+        auto offset_input = std::make_shared<Tensor>(*offset_storage, infini_train::kDataTypeToSize.at(dtype),
+                                                     std::vector<int64_t>{2, 4});
+        check_graph("Max/Min signed-zero ties and offset view", offset_input,
+                    std::span(zeros_and_ties).subspan(1), 1, true, std::array<float, 2>{3, -5});
+
+        const std::vector<int64_t> special_shape{6, 4};
+        const std::array<float, 24> special{nan, 2, 2, -1, 3, nan, -2, -2, 4, 4, 0, nan,
+                                            nan, nan, nan, nan, inf, inf, -inf, -inf, 1, 1, 0, 0};
+        const std::array<float, 6> nonfinite_dy{inf, -inf, nan, 7, nan, -inf};
+        const auto x = make(special_shape, special);
+        const auto dy = make({6}, nonfinite_dy);
+        for (bool maximum : {true, false}) {
+            const auto saved = DispatchExtremaForward(x, 1, false, maximum);
+            CHECK(saved->Dims() == std::vector<int64_t>{6} && saved->Dtype() == dtype && saved->GetDevice() == device);
+            runtime->SynchronizeStream(stream);
+            const auto observed = ReadElementwiseTensor(*saved);
+            const auto reference = ReferenceExtrema(special, special_shape, 1, maximum, dtype);
+            for (size_t i = 0; i < observed.size(); ++i) {
+                if (i >= 4 || !std::isnan(observed[i])) {
+                    CHECK_EQ(observed[i], reference[i]) << "NaN behavior slice " << i;
+                }
+            }
+            const auto *label = maximum ? "Max" : "Min";
+            std::cout << "SPECIAL " << label << " " << infini_train::kDataTypeToDesc.at(dtype) << " saved";
+            for (float value : observed) {
+                std::cout << " " << value;
+            }
+            std::cout << std::endl;
+            const auto expected = ReferenceExtremaBackward(special, observed, nonfinite_dy, special_shape, 1, dtype, dtype);
+            const auto actual = DispatchExtremaBackward(dy, x, saved, 1, false, maximum);
+            CheckElementwiseValues("nonfinite dy and observed saved values", actual, device, dtype, special_shape,
+                                   expected, true, true);
+            std::cout << "SPECIAL " << label << " " << infini_train::kDataTypeToDesc.at(dtype) << " grad";
+            for (float value : ReadElementwiseTensor(*actual)) {
+                std::cout << " " << value;
+            }
+            std::cout << std::endl;
+
+            std::array<float, 6> nan_values;
+            nan_values.fill(nan);
+            const auto nan_saved = make({6}, nan_values);
+            CheckElementwiseValues("saved NaN selects no gradients",
+                                   DispatchExtremaBackward(dy, x, nan_saved, 1, false, maximum),
+                                   device, dtype, special_shape, std::array<float, 24>{}, true, true);
+        }
+    }
+}
+
+void MeasureExtrema(Device device) {
+    constexpr int warmups = 5, samples = 20;
+    const std::vector<int64_t> shape{16, 128, 512};
+    const size_t size = 16 * 128 * 512;
+    auto *runtime = infini_train::core::GetDeviceGuardImpl(device.type());
+    auto *stream = runtime->GetStream(device);
+    std::vector<float> values(size);
+    for (size_t i = 0; i < size; ++i) {
+        // Adjacent pairs tie on either measured axis.
+        values[i] = static_cast<float>((i % 512) / 2 % 11 + ((i / 512) % 128) / 2 % 13);
+    }
+    for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+        const auto *precision = dtype == DataType::kFLOAT32 ? "FP32" : "BF16";
+        const auto bytes = infini_train::kDataTypeToSize.at(dtype);
+        const auto input = MakeElementwiseTensor(device, dtype, shape, values);
+        for (int64_t axis : {-1, 1}) {
+            const size_t normal_axis = axis < 0 ? axis + static_cast<int64_t>(shape.size()) : axis;
+            const auto out_shape = ExtremaOutputShape(shape, normal_axis, false);
+            std::vector<float> seeds(size / shape[normal_axis]);
+            for (size_t i = 0; i < seeds.size(); ++i) {
+                seeds[i] = float(int(i % 13) - 5) / 2;
+            }
+            for (std::string_view op : {"MinForward", "MaxBackward", "MinBackward"}) {
+                const bool forward = op == "MinForward";
+                const bool maximum = op == "MaxBackward";
+                const auto dy = forward ? nullptr : MakeElementwiseTensor(device, dtype, out_shape, seeds);
+                const auto saved = forward ? nullptr : DispatchExtremaForward(input, axis, false, maximum);
+                const auto submit = [&] {
+                    return forward ? DispatchExtremaForward(input, axis, false, false)
+                                   : DispatchExtremaBackward(dy, input, saved, axis, false, maximum);
+                };
+                const auto peak = [&](const char *phase) {
+                    const auto [live, reserved] = runtime->GetMemPoolPeakMB(device);
+                    std::cout << "POOL " << precision << " " << op << " " << axis << " " << phase << " live_mib="
+                              << live << " reserved_mib=" << reserved << std::endl;
+                };
+                runtime->SynchronizeStream(stream);
+                runtime->ResetMemPoolHighWatermarks(device);
+                peak("input_baseline");
+                std::cout << "BEGIN " << precision << " " << op << " " << axis << " warmup" << std::endl;
+                for (int i = 0; i < warmups; ++i) {
+                    const auto output = submit();
+                    runtime->SynchronizeStream(stream);
+                }
+                peak("warmup");
+                runtime->SynchronizeStream(stream);
+                runtime->ResetMemPoolHighWatermarks(device);
+                peak("steady_baseline");
+                std::cout << "BEGIN " << precision << " " << op << " " << axis << " steady" << std::endl;
+                std::array<double, samples> elapsed{};
+                ElementwiseTensor output;
+                for (int i = 0; i < samples; ++i) {
+                    const auto start = std::chrono::steady_clock::now();
+                    auto result = submit();
+                    runtime->SynchronizeStream(stream);
+                    elapsed[i] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+                    if (i == samples - 1) {
+                        output = std::move(result);
+                    }
+                }
+                peak("steady");
+                std::ranges::sort(elapsed);
+                std::cout << "BENCH " << precision << " " << op << " axis=" << axis
+                          << " output_bytes=" << output->SizeInBytes() << " mask_bytes=" << (forward ? 0 : size)
+                          << " zero_bytes=" << (forward ? 0 : bytes) << " median_us="
+                          << (elapsed[samples / 2 - 1] + elapsed[samples / 2]) / 2
+                          << " p95_us=" << elapsed[18] << " warmups=" << warmups << " samples=" << samples << std::endl;
+                const auto reference = ReferenceExtrema(values, shape, normal_axis, maximum, dtype);
+                if (forward) {
+                    CheckElementwiseValues("training MinForward", output, device, dtype, out_shape, reference, true);
+                } else {
+                    const auto grad = ReferenceExtremaBackward(values, reference, seeds, shape, normal_axis, dtype, dtype);
+                    CheckElementwiseValues("training extrema backward", output, device, dtype, shape, grad, true, true);
+                }
+            }
+        }
+    }
+}
+
+void RejectInvalidExtrema(Device device, std::string_view mode) {
+    const auto fp32 = [&](std::vector<int64_t> shape) {
+        return std::make_shared<Tensor>(shape, DataType::kFLOAT32, device);
+    };
+    if (mode == "--extrema-bad-axis") {
+        DispatchExtremaForward(fp32({2, 3}), -3, false, false);
+    } else if (mode == "--extrema-rank-zero") {
+        DispatchExtremaForward(fp32({}), 0, false, false);
+    } else if (mode == "--extrema-empty-axis") {
+        DispatchExtremaForward(fp32({2, 0}), 1, false, false);
+    } else if (mode == "--extrema-bad-dtype") {
+        const auto half = std::make_shared<Tensor>(std::vector<int64_t>{2}, DataType::kFLOAT16, device);
+        DispatchExtremaForward(half, 0, false, false);
+    } else if (mode == "--extrema-bad-gradient") {
+        DispatchExtremaBackward(fp32({2, 1}), fp32({2, 3}), fp32({2}), 1, false, true);
+    } else {
+        LOG(FATAL) << "Unknown extrema smoke mode " << mode;
+    }
+    LOG(FATAL) << "Invalid extrema arguments were accepted " << mode;
 }
 
 void CheckGradientAccumulationAndSgd(infini_train::Device device) {
@@ -1548,6 +1830,21 @@ int main(int argc, char **argv) {
         CheckTensorAndSequenceParallel(*type);
         return 0;
     }
+    if (argc == 2 && std::string_view(argv[1]).starts_with("--extrema")) {
+        const std::string_view mode(argv[1]);
+        auto *runtime = infini_train::core::GetDeviceGuardImpl(*type);
+        CHECK_EQ(runtime->DeviceCount(), 1) << "Set ASCEND_RT_VISIBLE_DEVICES to one idle physical NPU";
+        const Device device(*type, 0);
+        infini_train::core::DeviceGuard guard(device);
+        if (mode == "--extrema") {
+            CheckExtremaBackward(device);
+        } else if (mode == "--extrema-bench") {
+            MeasureExtrema(device);
+        } else {
+            RejectInvalidExtrema(device, mode);
+        }
+        return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]).starts_with("--elementwise-backward")) {
         const std::string_view mode(argv[1]);
         auto *runtime = infini_train::core::GetDeviceGuardImpl(*type);
@@ -1582,7 +1879,8 @@ int main(int argc, char **argv) {
     }
     CHECK_EQ(argc, 1)
         << "Usage: ascend_smoke [--ccl|--ccl-multiprocess|--p2p|--tp|"
-           "--elementwise-backward[-bench|-bad-broadcast|-bad-dtype|-mixed-leaf]]";
+           "--elementwise-backward[-bench|-bad-broadcast|-bad-dtype|-mixed-leaf]|"
+           "--extrema[-bench|-bad-axis|-rank-zero|-empty-axis|-bad-dtype|-bad-gradient]]";
 
     auto *impl = infini_train::core::GetDeviceGuardImpl(*type);
     CHECK_EQ(impl->DeviceCount(), 1) << "Set ASCEND_RT_VISIBLE_DEVICES to one idle physical NPU";
