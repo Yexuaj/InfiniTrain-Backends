@@ -10,10 +10,13 @@
 #include "aclnnop/aclnn_exp.h"
 #include "aclnnop/aclnn_log.h"
 #include "aclnnop/aclnn_mul.h"
+#include "aclnnop/aclnn_neg.h"
 #include "aclnnop/aclnn_pow.h"
+#include "aclnnop/aclnn_reciprocal.h"
 #include "aclnnop/aclnn_sub.h"
 #include "aclnnop/aclnn_tanh.h"
 #include "aclnnop/aclnn_tanh_backward.h"
+#include "aclnnop/aclnn_zero.h"
 
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -238,6 +241,87 @@ std::shared_ptr<Tensor> LogForward(const std::shared_ptr<Tensor> &input) {
     return UnaryForward<aclnnLogGetWorkspaceSize, aclnnLog>(input);
 }
 
+void CheckBackwardDtype(const char *op, DataType dtype) {
+    CHECK(dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16)
+        << op << " received " << kDataTypeToDesc.at(dtype) << "; Ascend supports FP32 and BF16";
+}
+
+void CheckUnaryBackward(const char *op, const Tensor &dy, const Tensor &saved) {
+    CHECK(dy.GetDevice() == saved.GetDevice()) << op << " requires tensors on the same device";
+    CHECK(dy.Dims() == saved.Dims()) << op << " gradient shape must match the forward output";
+    CheckBackwardDtype(op, dy.Dtype());
+    CheckBackwardDtype(op, saved.Dtype());
+}
+
+std::shared_ptr<Tensor> ExpBackward(const std::shared_ptr<Tensor> &dy, const std::shared_ptr<Tensor> &output) {
+    CheckUnaryBackward("ExpBackward", *dy, *output);
+    core::DeviceGuard guard(dy->GetDevice());
+    return MulForward(dy, output);
+}
+
+std::shared_ptr<Tensor> LogBackward(const std::shared_ptr<Tensor> &dy, const std::shared_ptr<Tensor> &input) {
+    CheckUnaryBackward("LogBackward", *dy, *input);
+    core::DeviceGuard guard(dy->GetDevice());
+    const auto dtype = PromoteDataTypes(dy->Dtype(), input->Dtype());
+    if (dy->NumElements() == 0) {
+        return std::make_shared<Tensor>(input->Dims(), dtype, input->GetDevice());
+    }
+
+    auto reciprocal = UnaryForward<aclnnReciprocalGetWorkspaceSize, aclnnReciprocal>(CastIfNeeded(input, dtype));
+    return MulForward(dy, reciprocal);
+}
+
+std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
+DivBackward(const std::shared_ptr<Tensor> &dy, const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+    const auto device = a->GetDevice();
+    CHECK(dy->GetDevice() == device && b->GetDevice() == device) << "DivBackward requires tensors on the same device";
+    CHECK(dy->Dims() == a->Dims()) << "DivBackward gradient shape must match the forward output";
+    CheckBackwardDtype("DivBackward", dy->Dtype());
+    CheckBackwardDtype("DivBackward", a->Dtype());
+    CheckBackwardDtype("DivBackward", b->Dtype());
+    const auto aligned_b_dims = AlignBroadcastShape(a->Dims(), b->Dims());
+    const auto dtype = PromoteDataTypes(a->Dtype(), b->Dtype());
+    core::DeviceGuard guard(device);
+
+    if (dy->NumElements() == 0) {
+        auto da = std::make_shared<Tensor>(a->Dims(), dtype, device);
+        auto db = std::make_shared<Tensor>(b->Dims(), dtype, device);
+        if (db->NumElements() != 0) {
+            auto desc = DescribeContiguousTensor(*db);
+            RunOperator(device,
+                        [&](uint64_t *size, aclOpExecutor **executor) {
+                            return aclnnInplaceZeroGetWorkspaceSize(desc.get(), size, executor);
+                        },
+                        aclnnInplaceZero);
+        }
+        return {std::move(da), std::move(db)};
+    }
+
+    auto grad = CastIfNeeded(dy, dtype);
+    auto lhs = CastIfNeeded(a, dtype);
+    auto rhs = CastIfNeeded(b, dtype);
+    // Preserve the MACA derivative order at zero and other non-finite inputs.
+    auto da = MulForward(grad, UnaryForward<aclnnReciprocalGetWorkspaceSize, aclnnReciprocal>(rhs));
+    auto local_db = DivForward(UnaryForward<aclnnNegGetWorkspaceSize, aclnnNeg>(lhs), MulForward(rhs, rhs));
+    auto db = MulForward(grad, local_db);
+
+    const size_t leading_axes = aligned_b_dims.size() - b->Dims().size();
+    std::vector<int64_t> axes;
+    for (size_t axis = 0; axis < aligned_b_dims.size(); ++axis) {
+        if (axis < leading_axes || aligned_b_dims[axis] != a->Dims()[axis]) {
+            axes.push_back(static_cast<int64_t>(axis));
+        }
+    }
+    if (axes.empty()) {
+        return {std::move(da), std::move(db)};
+    }
+
+    auto reduced = std::make_shared<Tensor>(b->Dims(), dtype, device);
+    Tensor aligned_output(*reduced, 0, aligned_b_dims);
+    ReduceSum(*db, aligned_output, axes, /*keep_dims=*/true);
+    return {std::move(da), std::move(reduced)};
+}
+
 std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> MulBackward(const std::shared_ptr<Tensor> &grad_output,
                                                                         const std::shared_ptr<Tensor> &a,
                                                                         const std::shared_ptr<Tensor> &b) {
@@ -380,8 +464,11 @@ REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, SubBackward, SubBackward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, NegForward, NegForward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, NegBackward, NegForward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, DivForward, DivForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, DivBackward, DivBackward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, ExpForward, ExpForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, ExpBackward, ExpBackward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, LogForward, LogForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, LogBackward, LogBackward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, MulForward, MulForward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, MulBackward, MulBackward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, MulScalarForward, MulScalarForward)

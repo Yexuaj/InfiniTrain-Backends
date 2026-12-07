@@ -44,6 +44,372 @@
 
 namespace {
 
+using ElementwiseTensor = std::shared_ptr<infini_train::Tensor>;
+using ElementwiseGradients = std::pair<ElementwiseTensor, ElementwiseTensor>;
+using infini_train::DataType;
+using infini_train::Device;
+using infini_train::Tensor;
+
+float RoundElementwise(float value, DataType dtype) {
+    return dtype == DataType::kBFLOAT16 ? static_cast<float>(infini_train::BF16(value)) : value;
+}
+
+ElementwiseTensor MakeElementwiseTensor(Device device, DataType dtype, const std::vector<int64_t> &shape,
+                                        std::span<const float> values) {
+    auto tensor = std::make_shared<Tensor>(shape, dtype, device);
+    CHECK_EQ(tensor->NumElements(), values.size());
+    auto *runtime = infini_train::core::GetDeviceGuardImpl(device.type());
+    auto *stream = runtime->GetStream(device);
+    if (dtype == DataType::kBFLOAT16) {
+        std::vector<infini_train::BF16> encoded;
+        encoded.reserve(values.size());
+        for (float value : values) {
+            encoded.emplace_back(value);
+        }
+        runtime->MemcpyAsync(tensor->DataPtr(), encoded.data(), tensor->SizeInBytes(),
+                             infini_train::core::MemcpyKind::kH2D, stream);
+    } else {
+        runtime->MemcpyAsync(tensor->DataPtr(), values.data(), tensor->SizeInBytes(),
+                             infini_train::core::MemcpyKind::kH2D, stream);
+    }
+    return tensor;
+}
+
+std::vector<float> ReadElementwiseTensor(Tensor &tensor) {
+    if (tensor.NumElements() == 0) {
+        return {};
+    }
+    auto host = tensor.To(Device());
+    if (tensor.Dtype() == DataType::kBFLOAT16) {
+        auto *data = static_cast<const infini_train::BF16 *>(host.DataPtr());
+        std::vector<float> result;
+        result.reserve(tensor.NumElements());
+        for (size_t i = 0; i < tensor.NumElements(); ++i) {
+            result.push_back(static_cast<float>(data[i]));
+        }
+        return result;
+    }
+    auto *data = static_cast<const float *>(host.DataPtr());
+    return {data, data + tensor.NumElements()};
+}
+
+void CheckElementwiseValues(const char *label, const ElementwiseTensor &tensor, Device device, DataType dtype,
+                            const std::vector<int64_t> &shape, std::span<const float> reference, bool exact = false,
+                            bool check_zero_sign = false) {
+    CHECK(tensor) << label;
+    CHECK(tensor->GetDevice() == device && tensor->Dims() == shape) << label;
+    CHECK(tensor->Dtype() == dtype)
+        << label << " expected " << infini_train::kDataTypeToDesc.at(dtype) << ", got "
+        << infini_train::kDataTypeToDesc.at(tensor->Dtype());
+    auto *runtime = infini_train::core::GetDeviceGuardImpl(device.type());
+    runtime->SynchronizeStream(runtime->GetStream(device));
+    const auto values = ReadElementwiseTensor(*tensor);
+    CHECK_EQ(values.size(), reference.size()) << label;
+    const auto bf16 = dtype == DataType::kBFLOAT16;
+    const double atol = bf16 ? 2e-2 : 1e-5;
+    const double rtol = bf16 ? 2e-2 : 1e-4;
+    double max_abs = 0, max_rel = 0;
+    for (size_t i = 0; i < values.size(); ++i) {
+        const auto expected = reference[i];
+        const auto actual = values[i];
+        if (std::isnan(expected)) {
+            CHECK(std::isnan(actual)) << label << " element " << i << " expected NaN, got " << actual;
+        } else if (std::isinf(expected)) {
+            CHECK_EQ(actual, expected) << label << " infinity at element " << i;
+        } else {
+            CHECK(std::isfinite(actual)) << label << " finite at element " << i << ", got " << actual;
+            const double error = std::abs(double(actual) - expected);
+            max_abs = std::max(max_abs, error);
+            if (expected != 0) {
+                max_rel = std::max(max_rel, error / std::abs(expected));
+            }
+            if (exact || expected == 0) {
+                CHECK_EQ(actual, expected) << label << " element " << i;
+                if (expected == 0 && check_zero_sign) {
+                    CHECK_EQ(std::signbit(actual), std::signbit(expected)) << label << " zero sign at element " << i;
+                }
+            } else {
+                CHECK_LE(error, atol + rtol * std::abs(expected)) << label << " element " << i;
+            }
+        }
+    }
+    std::cout << "PASS: " << label << " " << (bf16 ? "BF16" : "FP32") << " max_abs=" << max_abs
+              << " max_rel=" << max_rel << std::endl;
+}
+
+std::pair<std::vector<float>, std::vector<float>>
+ReferenceDivBackward(std::span<const float> dy, std::span<const float> a, std::span<const float> b,
+                     const std::vector<int64_t> &a_shape, const std::vector<int64_t> &b_shape, DataType dtype) {
+    std::vector<float> da(a.size());
+    std::vector<double> sums(b.size());
+    const size_t leading = a_shape.size() - b_shape.size();
+    const auto round = [dtype](float x) { return RoundElementwise(x, dtype); };
+    for (size_t i = 0; i < a.size(); ++i) {
+        size_t remaining = i, b_index = 0, b_stride = 1;
+        for (size_t axis = a_shape.size(); axis-- > leading;) {
+            const auto coordinate = remaining % a_shape[axis];
+            remaining /= a_shape[axis];
+            const auto extent = b_shape[axis - leading];
+            b_index += extent == 1 ? 0 : coordinate * b_stride;
+            b_stride *= extent;
+        }
+        const auto denominator = round(b[b_index]);
+        const auto grad = round(dy[i]);
+        da[i] = round(grad * round(1.0f / denominator));
+        const auto contribution = round(grad * round(-round(a[i]) / round(denominator * denominator)));
+        if (a_shape == b_shape) {
+            sums[b_index] = contribution;
+        } else {
+            sums[b_index] += contribution;
+        }
+    }
+    std::vector<float> db;
+    db.reserve(sums.size());
+    for (double sum : sums) {
+        db.push_back(round(static_cast<float>(sum)));
+    }
+    return {std::move(da), std::move(db)};
+}
+
+ElementwiseGradients DispatchDivBackward(Device device, const ElementwiseTensor &dy, const ElementwiseTensor &a,
+                                         const ElementwiseTensor &b) {
+    return infini_train::Dispatcher::Instance().Call<ElementwiseGradients>({device.type(), "DivBackward"}, dy, a, b);
+}
+
+ElementwiseTensor DispatchUnaryBackward(Device device, const char *op, const ElementwiseTensor &dy,
+                                        const ElementwiseTensor &saved) {
+    return infini_train::Dispatcher::Instance().Call<ElementwiseTensor>({device.type(), op}, dy, saved);
+}
+
+void CheckElementwiseBackward(Device device) {
+    const std::array<float, 6> a_fixed{2, 4, 8, 6, 8, 12}, dy_fixed{1, -2, 3, 4, 5, -6};
+    const std::array<float, 3> b_fixed{2, 4, 2};
+    const std::array<float, 6> da_fixed{0.5f, -0.5f, 1.5f, 2, 1.25f, -3};
+    const std::array<float, 3> db_fixed{-6.5f, -2, 12};
+    const float inf = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const auto ones = MakeElementwiseTensor(device, DataType::kFLOAT32, {6}, std::array<float, 6>{1, 1, 1, 1, 1, 1});
+    const auto backward = [&](const ElementwiseTensor &output, const ElementwiseTensor &seed) {
+        if (output->Dtype() == seed->Dtype()) {
+            output->Backward(seed);
+        } else {
+            // Tensor::Backward checks the root dtype. The FP32 multiply supplies
+            // a mixed-dtype seed to the BF16 operation through its autograd edge.
+            const auto scale = std::make_shared<Tensor>(*ones, 0, output->Dims());
+            output->Mul(scale)->Backward(seed);
+        }
+    };
+    for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+        const auto make = [&](const std::vector<int64_t> &shape, std::span<const float> values) {
+            return MakeElementwiseTensor(device, dtype, shape, values);
+        };
+        auto a = make({2, 3}, a_fixed);
+        auto b = make({3}, b_fixed);
+        auto dy = MakeElementwiseTensor(device, DataType::kFLOAT32, {2, 3}, dy_fixed);
+        auto [da, db] = DispatchDivBackward(device, dy, a, b);
+        CheckElementwiseValues("DivBackward exact da (FP32 dy)", da, device, dtype, {2, 3}, da_fixed, true);
+        CheckElementwiseValues("DivBackward exact db (FP32 dy)", db, device, dtype, {3}, db_fixed, true);
+
+        a->RequiresGrad();
+        b->RequiresGrad();
+        for (int pass : {1, 2}) {
+            backward(a->Div(b), dy);
+            auto want_a = da_fixed;
+            auto want_b = db_fixed;
+            for (auto &value : want_a) {
+                value *= pass;
+            }
+            for (auto &value : want_b) {
+                value *= pass;
+            }
+            CheckElementwiseValues("Div autograd accumulated da", a->grad(), device, dtype, {2, 3}, want_a, true);
+            CheckElementwiseValues("Div autograd accumulated db", b->grad(), device, dtype, {3}, want_b, true);
+        }
+
+        const auto check_div = [&](const char *label, const std::vector<int64_t> &a_shape,
+                                   const std::vector<int64_t> &b_shape, std::span<const float> a_values,
+                                   std::span<const float> b_values, std::span<const float> dy_values, bool signed_zero) {
+            const auto [want_a, want_b] = ReferenceDivBackward(dy_values, a_values, b_values, a_shape, b_shape, dtype);
+            auto left = make(a_shape, a_values);
+            auto right = make(b_shape, b_values);
+            auto seed = make(a_shape, dy_values);
+            auto [grad_a, grad_b] = DispatchDivBackward(device, seed, left, right);
+            CheckElementwiseValues(label, grad_a, device, dtype, a_shape, want_a, false, signed_zero);
+            CheckElementwiseValues(label, grad_b, device, dtype, b_shape, want_b, false, signed_zero);
+        };
+        std::array<float, 24> large_a{}, large_dy{};
+        for (size_t i = 0; i < large_a.size(); ++i) {
+            large_a[i] = (int(i % 11) - 4) / 4.0f;
+            large_dy[i] = (int(i % 7) - 3) / 2.0f;
+        }
+        check_div("DivBackward right axes [1,3,1]", {2, 3, 4}, {1, 3, 1}, large_a, b_fixed, large_dy, false);
+        check_div("DivBackward omitted axis [3,1]", {2, 3, 4}, {3, 1}, large_a, b_fixed, large_dy, false);
+        check_div("DivBackward scalar", {2, 3}, {}, a_fixed, std::span(b_fixed).first(1), dy_fixed, false);
+        check_div("DivBackward empty da, zero db", {2, 0, 3}, {1, 1, 3}, {}, b_fixed, {}, false);
+        check_div("DivBackward empty da and db", {2, 0, 3}, {0, 3}, {}, {}, {}, false);
+        const std::array<float, 6> special_b{0.0f, -0.0f, inf, -inf, nan, 1e-18f};
+        check_div("DivBackward same shape signed zero and nonfinite", {6}, {6}, a_fixed, special_b, dy_fixed, true);
+        check_div("DivBackward reduced nonfinite", {2, 3}, {3}, a_fixed, std::span(special_b).first(3), dy_fixed,
+                  false);
+
+        const std::vector<int64_t> shape{6};
+        const std::array<float, 6> exp_x{-1.0f, 2.0f, -0.25f, 100.0f, -inf, nan};
+        const std::array<float, 6> log_x{2.0f, -2.0f, 0.0f, -0.0f, inf, nan};
+        for (bool exponential : {true, false}) {
+            const char *op = exponential ? "ExpBackward" : "LogBackward";
+            auto operand = make(shape, exponential ? exp_x : log_x)->RequiresGrad();
+            auto forward = [&]() { return exponential ? operand->Exp() : operand->Log(); };
+            auto output = forward();
+            auto saved = exponential ? output : operand;
+            std::array<float, 6> accumulated{};
+            for (bool first : {true, false}) {
+                const auto grad_dtype = first ? dtype : DataType::kFLOAT32;
+                const auto result_dtype = infini_train::PromoteDataTypes(dtype, grad_dtype);
+                const auto seed = MakeElementwiseTensor(device, grad_dtype, shape, dy_fixed);
+                std::array<float, 6> ref{};
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    const auto x = RoundElementwise(exponential ? exp_x[i] : log_x[i], dtype);
+                    const auto derivative = exponential ? RoundElementwise(std::exp(x), dtype)
+                                                        : RoundElementwise(1.0f / x, result_dtype);
+                    ref[i] = RoundElementwise(RoundElementwise(dy_fixed[i], grad_dtype) * derivative, result_dtype);
+                }
+                CheckElementwiseValues(op, DispatchUnaryBackward(device, op, seed, saved),
+                                       device, result_dtype, shape, ref, false, true);
+                backward(first ? output : forward(), seed);
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    const auto leaf_grad = RoundElementwise(ref[i], dtype);
+                    accumulated[i] = first ? leaf_grad : RoundElementwise(accumulated[i] + leaf_grad, dtype);
+                }
+                // An initialized leaf gradient keeps its dtype on mixed-dtype accumulation.
+                CheckElementwiseValues(exponential ? "Exp autograd" : "Log autograd", operand->grad(), device, dtype,
+                                       shape, accumulated, false, true);
+            }
+            auto empty = make({2, 0, 3}, {});
+            CheckElementwiseValues("unary empty gradient", DispatchUnaryBackward(device, op, empty, empty),
+                                   device, dtype, {2, 0, 3}, {});
+        }
+
+        const auto storage = make({7}, std::array<float, 7>{0, 2, 4, 1, 2, 4, 1});
+        const auto offset = infini_train::kDataTypeToSize.at(dtype);
+        const auto view = std::make_shared<Tensor>(*storage, offset, shape);
+        const auto seed = make(shape, dy_fixed);
+        std::array<float, 6> view_grad{};
+        for (size_t i = 0; i < view_grad.size(); ++i) {
+            view_grad[i] = dy_fixed[i] / std::array<float, 3>{2, 4, 1}[i % 3];
+        }
+        auto grad = DispatchUnaryBackward(device, "LogBackward", seed, view);
+        for (int iter = 0; iter < 8; ++iter) {
+            grad = DispatchUnaryBackward(device, "LogBackward", seed, view);
+        }
+        CheckElementwiseValues("LogBackward offset view and queued pool reuse", grad, device, dtype, shape,
+                               view_grad, true);
+    }
+
+    // Characterize 910B behavior on a BF16 subnormal whose reciprocal is representable in FP32.
+    const std::array<float, 2> subnormals{std::ldexp(1.0f, -127), -std::ldexp(1.0f, -127)};
+    const auto subnormal = MakeElementwiseTensor(device, DataType::kBFLOAT16, {2}, subnormals);
+    const auto seed = MakeElementwiseTensor(device, DataType::kFLOAT32, {2}, std::array<float, 2>{1, 1});
+    auto result = DispatchUnaryBackward(device, "LogBackward", seed, subnormal);
+    auto *runtime = infini_train::core::GetDeviceGuardImpl(device.type());
+    runtime->SynchronizeStream(runtime->GetStream(device));
+    const auto stored = ReadElementwiseTensor(*subnormal);
+    const auto actual = ReadElementwiseTensor(*result);
+    for (size_t i = 0; i < actual.size(); ++i) {
+        CHECK_EQ(stored[i], subnormals[i]);
+        CHECK_EQ(std::signbit(actual[i]), std::signbit(subnormals[i]));
+        if (std::isfinite(actual[i])) {
+            CHECK_EQ(actual[i], 1.0f / subnormals[i]);
+        } else {
+            CHECK(std::isinf(actual[i]));
+        }
+    }
+    std::cout << "PASS: BF16 subnormal input to FP32 LogBackward gives " << actual[0] << ", " << actual[1] << std::endl;
+}
+
+void MeasureElementwiseBackward(Device device) {
+    constexpr int warmups = 5, samples = 20;
+    const std::vector<int64_t> shape{16, 128, 512}, b_shape{1, 128, 1};
+    constexpr size_t size = 16 * 128 * 512;
+    auto *runtime = infini_train::core::GetDeviceGuardImpl(device.type());
+    auto *stream = runtime->GetStream(device);
+    std::vector<float> a(size), dy(size);
+    std::array<float, 128> b{};
+    for (size_t i = 0; i < size; ++i) {
+        a[i] = 0.5f + float(i % 7) / 8;
+        dy[i] = (int(i % 13) - 5) / 8.0f;
+    }
+    for (size_t i = 0; i < b.size(); ++i) {
+        b[i] = 1.0f + float(i % 5) / 4;
+    }
+    for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+        const auto *precision = dtype == DataType::kFLOAT32 ? "FP32" : "BF16";
+        const auto bytes = infini_train::kDataTypeToSize.at(dtype);
+        for (const char *op : {"ExpBackward", "LogBackward", "DivBackward"}) {
+            const std::string_view name(op);
+            const bool division = name == "DivBackward";
+            const bool logarithm = name == "LogBackward";
+            const auto x = MakeElementwiseTensor(device, dtype, shape, a);
+            const auto seed = MakeElementwiseTensor(device, dtype, shape, dy);
+            const auto right = division ? MakeElementwiseTensor(device, dtype, b_shape, b) : nullptr;
+            const auto submit = [&]() -> ElementwiseGradients {
+                if (division) {
+                    return DispatchDivBackward(device, seed, x, right);
+                }
+                return {DispatchUnaryBackward(device, op, seed, x), nullptr};
+            };
+
+            const auto report_peak = [&](const char *phase) {
+                const auto [used, reserved] = runtime->GetMemPoolPeakMB(device);
+                std::cout << "POOL " << precision << " " << op << " " << phase << " live_peak_mib=" << used
+                          << " reserved_peak_mib=" << reserved << std::endl;
+            };
+            runtime->SynchronizeStream(stream);
+            runtime->ResetMemPoolHighWatermarks(device);
+            report_peak("baseline");
+            std::cout << "BEGIN " << precision << " " << op << " warmup" << std::endl;
+            for (int i = 0; i < warmups; ++i) {
+                const auto result = submit();
+                runtime->SynchronizeStream(stream);
+            }
+            report_peak("warmup");
+            runtime->SynchronizeStream(stream);
+            runtime->ResetMemPoolHighWatermarks(device);
+            report_peak("steady_baseline");
+            std::cout << "BEGIN " << precision << " " << op << " steady" << std::endl;
+            std::array<double, samples> elapsed_us{};
+            ElementwiseGradients result;
+            for (int i = 0; i < samples; ++i) {
+                const auto start = std::chrono::steady_clock::now();
+                auto gradients = submit();
+                runtime->SynchronizeStream(stream);
+                elapsed_us[i] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+                if (i == samples - 1) {
+                    result = std::move(gradients);
+                }
+            }
+            report_peak("steady");
+            std::ranges::sort(elapsed_us);
+            std::cout << "BENCH " << precision << " " << op << " output_bytes="
+                      << (size + (division ? b.size() : 0)) * bytes << " median_us="
+                      << (elapsed_us[samples / 2 - 1] + elapsed_us[samples / 2]) / 2
+                      << " p95_us=" << elapsed_us[18] << " warmups=" << warmups << " samples=" << samples << std::endl;
+
+            if (division) {
+                const auto [da, db] = ReferenceDivBackward(dy, a, b, shape, b_shape, dtype);
+                CheckElementwiseValues("training-scale DivBackward da", result.first, device, dtype, shape, da);
+                CheckElementwiseValues("training-scale DivBackward db", result.second, device, dtype, b_shape, db);
+            } else {
+                std::vector<float> reference(size);
+                for (size_t i = 0; i < size; ++i) {
+                    const auto factor = logarithm ? RoundElementwise(1.0f / a[i], dtype) : a[i];
+                    reference[i] = RoundElementwise(dy[i] * factor, dtype);
+                }
+                CheckElementwiseValues(op, result.first, device, dtype, shape, reference);
+            }
+        }
+    }
+}
+
 void CheckGradientAccumulationAndSgd(infini_train::Device device) {
     using infini_train::DataType;
     using infini_train::Device;
@@ -1182,7 +1548,41 @@ int main(int argc, char **argv) {
         CheckTensorAndSequenceParallel(*type);
         return 0;
     }
-    CHECK_EQ(argc, 1) << "Usage: ascend_smoke [--ccl|--ccl-multiprocess|--p2p|--tp]";
+    if (argc == 2 && std::string_view(argv[1]).starts_with("--elementwise-backward")) {
+        const std::string_view mode(argv[1]);
+        auto *runtime = infini_train::core::GetDeviceGuardImpl(*type);
+        CHECK_EQ(runtime->DeviceCount(), 1) << "Set ASCEND_RT_VISIBLE_DEVICES to one idle physical NPU";
+        const Device device(*type, 0);
+        infini_train::core::DeviceGuard guard(device);
+        if (mode == "--elementwise-backward") {
+            CheckElementwiseBackward(device);
+        } else if (mode == "--elementwise-backward-bench") {
+            MeasureElementwiseBackward(device);
+        } else if (mode == "--elementwise-backward-bad-broadcast") {
+            const auto a = std::make_shared<Tensor>(std::vector<int64_t>{2, 3}, DataType::kFLOAT32, device);
+            const auto b = std::make_shared<Tensor>(std::vector<int64_t>{2}, DataType::kFLOAT32, device);
+            DispatchDivBackward(device, a, a, b);
+            LOG(FATAL) << "Invalid DivBackward broadcast was accepted";
+        } else if (mode == "--elementwise-backward-mixed-leaf") {
+            const std::vector<int64_t> shape{2};
+            const auto x = MakeElementwiseTensor(device, DataType::kBFLOAT16, shape, std::array<float, 2>{1, -1});
+            const auto ones = MakeElementwiseTensor(device, DataType::kFLOAT32, shape, std::array<float, 2>{1, 1});
+            const auto seed = MakeElementwiseTensor(device, DataType::kFLOAT32, shape, std::array<float, 2>{2, -3});
+            // The FP32 downstream op supplies FP32 dy to Exp; the upstream leaf enforces a BF16 first grad.
+            x->RequiresGrad()->Exp()->Mul(ones)->Backward(seed);
+            LOG(FATAL) << "Mixed dtype on first BF16 leaf accumulation was accepted";
+        } else if (mode == "--elementwise-backward-bad-dtype") {
+            const auto x = std::make_shared<Tensor>(std::vector<int64_t>{1}, DataType::kFLOAT16, device);
+            DispatchUnaryBackward(device, "LogBackward", x, x);
+            LOG(FATAL) << "Invalid LogBackward dtype was accepted";
+        } else {
+            LOG(FATAL) << "Unknown elementwise backward smoke mode " << mode;
+        }
+        return 0;
+    }
+    CHECK_EQ(argc, 1)
+        << "Usage: ascend_smoke [--ccl|--ccl-multiprocess|--p2p|--tp|"
+           "--elementwise-backward[-bench|-bad-broadcast|-bad-dtype|-mixed-leaf]]";
 
     auto *impl = infini_train::core::GetDeviceGuardImpl(*type);
     CHECK_EQ(impl->DeviceCount(), 1) << "Set ASCEND_RT_VISIBLE_DEVICES to one idle physical NPU";
