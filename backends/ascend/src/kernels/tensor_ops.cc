@@ -1,5 +1,6 @@
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <vector>
@@ -10,8 +11,11 @@
 #include "aclnnop/aclnn_eq_tensor.h"
 #include "aclnnop/aclnn_expand.h"
 #include "aclnnop/aclnn_fill_scalar.h"
+#include "aclnnop/aclnn_ger.h"
 #include "aclnnop/aclnn_mean.h"
+#include "aclnnop/aclnn_repeat_interleave.h"
 #include "aclnnop/aclnn_s_where.h"
+#include "aclnnop/aclnn_triu.h"
 
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/scalar.h"
@@ -271,6 +275,129 @@ std::shared_ptr<Tensor> SumBackward(const std::shared_ptr<Tensor> &grad, const s
     return ExpandReductionGradient(grad, shape, NormalizeAxis(axis, shape.size()), keep_dim, false);
 }
 
+std::shared_ptr<Tensor> OuterForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+    for (const auto &input : {a, b}) {
+        CHECK_EQ(input->Dims().size(), 1) << "OuterForward expects vectors";
+        CHECK(input->Dtype() == DataType::kFLOAT32)
+            << "OuterForward got " << kDataTypeToDesc.at(input->Dtype()) << ", supports FP32";
+    }
+    const auto device = a->GetDevice();
+    CHECK(b->GetDevice() == device);
+    core::DeviceGuard guard(device);
+    auto output = std::make_shared<Tensor>(std::vector<int64_t>{a->Dims()[0], b->Dims()[0]}, a->Dtype(), device);
+    if (output->NumElements() == 0) {
+        return output;
+    }
+
+    auto lhs = DescribeContiguousTensor(*a);
+    auto rhs = DescribeContiguousTensor(*b);
+    auto out = DescribeContiguousTensor(*output);
+    RunOperator(
+        device,
+        [&](uint64_t *size, aclOpExecutor **executor) {
+            return aclnnGerGetWorkspaceSize(lhs.get(), rhs.get(), out.get(), size, executor);
+        },
+        aclnnGer);
+    return output;
+}
+
+std::shared_ptr<Tensor> TriuForward(const std::shared_ptr<Tensor> &input, int64_t diagonal) {
+    CHECK_GE(input->Dims().size(), 2) << "TriuForward expects at least two dimensions";
+    const auto dtype = input->Dtype();
+    CHECK(dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16)
+        << "TriuForward got " << kDataTypeToDesc.at(dtype) << ", supports FP32 and BF16";
+    const auto device = input->GetDevice();
+    core::DeviceGuard guard(device);
+    auto output = std::make_shared<Tensor>(input->Dims(), dtype, device);
+    if (output->NumElements() == 0) {
+        return output;
+    }
+
+    auto src = DescribeContiguousTensor(*input);
+    auto dst = DescribeContiguousTensor(*output);
+    RunOperator(
+        device,
+        [&](uint64_t *size, aclOpExecutor **executor) {
+            return aclnnTriuGetWorkspaceSize(src.get(), diagonal, dst.get(), size, executor);
+        },
+        aclnnTriu);
+    return output;
+}
+
+void CheckRepeatAxis(int64_t dim, size_t rank) {
+    // Tensor::RepeatInterleave already normalizes negative axes.
+    CHECK_GE(dim, 0) << "RepeatInterleave axis out of range";
+    CHECK_LT(static_cast<size_t>(dim), rank) << "RepeatInterleave axis out of range";
+}
+
+std::shared_ptr<Tensor> RepeatInterleaveForward(const std::shared_ptr<Tensor> &input, int64_t repeat, int64_t dim) {
+    const auto dtype = input->Dtype();
+    CHECK(dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16 || dtype == DataType::kINT64)
+        << "RepeatInterleaveForward got " << kDataTypeToDesc.at(dtype) << ", supports FP32, BF16 and INT64";
+    auto shape = input->Dims();
+    CheckRepeatAxis(dim, shape.size());
+    CHECK_GT(repeat, 0) << "RepeatInterleaveForward repeat must be positive";
+    CHECK_LE(shape[dim], std::numeric_limits<int64_t>::max() / repeat) << "RepeatInterleave output axis overflow";
+    shape[dim] *= repeat;
+    const auto device = input->GetDevice();
+    core::DeviceGuard guard(device);
+    auto result = std::make_shared<Tensor>(shape, dtype, device);
+    if (result->NumElements() == 0) {
+        return result;
+    }
+
+    auto x = DescribeContiguousTensor(*input);
+    auto y = DescribeContiguousTensor(*result);
+    RunOperator(
+        device,
+        [&](uint64_t *size, aclOpExecutor **executor) {
+            return aclnnRepeatInterleaveIntWithDimGetWorkspaceSize(x.get(), repeat, dim, shape[dim], y.get(), size,
+                                                                   executor);
+        },
+        aclnnRepeatInterleaveIntWithDim);
+    return result;
+}
+
+std::shared_ptr<Tensor> RepeatInterleaveBackward(const std::shared_ptr<Tensor> &dy,
+                                                 const std::vector<int64_t> &input_dims, int64_t dim) {
+    const auto dtype = dy->Dtype();
+    CHECK(dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16)
+        << "RepeatInterleaveBackward got " << kDataTypeToDesc.at(dtype) << ", supports FP32 and BF16";
+    const auto &grad_dims = dy->Dims();
+    CHECK_EQ(grad_dims.size(), input_dims.size());
+    CheckRepeatAxis(dim, input_dims.size());
+    for (size_t index = 0; index < input_dims.size(); ++index) {
+        CHECK_GE(input_dims[index], 0);
+        if (index != static_cast<size_t>(dim)) {
+            CHECK_EQ(input_dims[index], grad_dims[index]);
+        }
+    }
+    if (input_dims[dim] == 0) {
+        CHECK_EQ(grad_dims[dim], 0);
+        return std::make_shared<Tensor>(*dy, 0, input_dims);
+    }
+    CHECK_GT(grad_dims[dim], 0);
+    CHECK_EQ(grad_dims[dim] % input_dims[dim], 0);
+    const auto repeat = grad_dims[dim] / input_dims[dim];
+    const auto device = dy->GetDevice();
+    core::DeviceGuard guard(device);
+    auto dx = std::make_shared<Tensor>(input_dims, dtype, device);
+    if (dx->NumElements() == 0) {
+        return dx;
+    }
+
+    auto expanded = input_dims;
+    expanded.insert(expanded.begin() + dim + 1, repeat);
+    Tensor repeats(*dy, 0, expanded);
+    const int64_t reduce_axis[]{dim + 1};
+    ReduceSum(repeats, *dx, reduce_axis, false);
+    return dx;
+}
+
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, OuterForward, OuterForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, TriuForward, TriuForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, RepeatInterleaveForward, RepeatInterleaveForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, RepeatInterleaveBackward, RepeatInterleaveBackward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, SumForward, SumForward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, MeanForward, MeanForward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, MaxForward, MaxForward)

@@ -2059,6 +2059,8 @@ void CheckTensorAndSequenceParallel(infini_train::Device::DeviceType type) {
 
 } // namespace
 
+void RunTransformerSmoke(infini_train::Device device, std::string_view mode);
+
 int main(int argc, char **argv) {
     using infini_train::DataType;
     using infini_train::Device;
@@ -2077,6 +2079,14 @@ int main(int argc, char **argv) {
     CHECK(type == Device::DeviceType::kPrivateUse1);
     std::cout << "PASS: ascend registered as PrivateUse1" << std::endl;
 
+    if (argc == 2 && std::string_view(argv[1]).starts_with("--transformer-")) {
+        auto *runtime = infini_train::core::GetDeviceGuardImpl(*type);
+        CHECK_EQ(runtime->DeviceCount(), 1) << "Set ASCEND_RT_VISIBLE_DEVICES to one idle physical NPU";
+        const Device device(*type, 0);
+        infini_train::core::DeviceGuard guard(device);
+        RunTransformerSmoke(device, argv[1]);
+        return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--ccl") {
         CheckHcclCollectives(*type);
         return 0;
@@ -2156,7 +2166,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     CHECK_EQ(argc, 1)
-        << "Usage: ascend_smoke [--ccl|--ccl-multiprocess|--p2p|--tp|"
+        << "Usage: ascend_smoke [--transformer-<mode>|--ccl|--ccl-multiprocess|--p2p|--tp|"
            "--elementwise-backward[-bench|-bad-broadcast|-bad-dtype|-mixed-leaf]|"
            "--extrema[-bench|-bad-axis|-rank-zero|-empty-axis|-bad-dtype|-bad-gradient]|"
            "--gather-backward[-bench]|--gather-{bad-axis,bad-shape,bad-non-gather,bad-index,bad-dtype,empty-axis}]";
