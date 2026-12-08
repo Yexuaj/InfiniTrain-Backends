@@ -29,3 +29,12 @@ add_ascend_model_example(gpt2)
 add_ascend_model_example(llama3)
 add_ascend_model_example(qwen3)
 add_ascend_model_example(mixtral)
+
+add_executable(ascend_mnist
+  mnist.cc
+  "${INFINITRAIN_SOURCE_DIR}/example/mnist/net.cc"
+)
+target_link_libraries(ascend_mnist PRIVATE InfiniTrain::Backend::AscendExecutable)
+set_target_properties(ascend_mnist PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+)

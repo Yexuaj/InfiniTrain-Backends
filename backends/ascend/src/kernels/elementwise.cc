@@ -15,6 +15,8 @@
 #include "aclnnop/aclnn_pow.h"
 #include "aclnnop/aclnn_reciprocal.h"
 #include "aclnnop/aclnn_rsqrt.h"
+#include "aclnnop/aclnn_sigmoid.h"
+#include "aclnnop/aclnn_sigmoid_backward.h"
 #include "aclnnop/aclnn_sin.h"
 #include "aclnnop/aclnn_sub.h"
 #include "aclnnop/aclnn_tanh.h"
@@ -276,6 +278,37 @@ std::shared_ptr<Tensor> CosForward(const std::shared_ptr<Tensor> &input) {
     return UnaryForward<aclnnCosGetWorkspaceSize, aclnnCos>(input);
 }
 
+std::shared_ptr<Tensor> SigmoidForward(const std::shared_ptr<Tensor> &input) {
+    CheckFloatDtype("SigmoidForward", input->Dtype());
+    core::DeviceGuard guard(input->GetDevice());
+    return UnaryForward<aclnnSigmoidGetWorkspaceSize, aclnnSigmoid>(input);
+}
+
+std::shared_ptr<Tensor> SigmoidBackward(const std::shared_ptr<Tensor> &output, const std::shared_ptr<Tensor> &dy) {
+    CheckUnaryBackward("SigmoidBackward", *dy, *output);
+    const auto device = output->GetDevice();
+    const auto dtype = PromoteDataTypes(dy->Dtype(), output->Dtype());
+    core::DeviceGuard guard(device);
+    auto dx = std::make_shared<Tensor>(output->Dims(), dtype, device);
+    if (dx->NumElements() == 0) {
+        return dx;
+    }
+
+    auto y = CastIfNeeded(output, dtype);
+    auto seed = CastIfNeeded(dy, dtype);
+    auto saved = DescribeContiguousTensor(*y);
+    auto grad_output = DescribeContiguousTensor(*seed);
+    auto grad_input = DescribeContiguousTensor(*dx);
+    RunOperator(
+        device,
+        [&](uint64_t *size, aclOpExecutor **executor) {
+            return aclnnSigmoidBackwardGetWorkspaceSize(grad_output.get(), saved.get(), grad_input.get(), size,
+                                                        executor);
+        },
+        aclnnSigmoidBackward);
+    return dx;
+}
+
 std::shared_ptr<Tensor> RsqrtForward(const std::shared_ptr<Tensor> &input) {
     CheckFloatDtype("RsqrtForward", input->Dtype());
     core::DeviceGuard guard(input->GetDevice());
@@ -517,6 +550,8 @@ REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, MulScalarBackward, MulScalarBa
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, ReciprocalForward, ReciprocalForward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, SinForward, SinForward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, CosForward, CosForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, SigmoidForward, SigmoidForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, SigmoidBackward, SigmoidBackward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, RsqrtForward, RsqrtForward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, RsqrtBackward, RsqrtBackward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, PowForward, PowForward)

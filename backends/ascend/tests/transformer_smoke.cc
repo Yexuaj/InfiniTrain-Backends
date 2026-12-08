@@ -1340,9 +1340,88 @@ void BenchmarkMoERouting(Device device) {
     });
 }
 
+void CheckSigmoid(Device device) {
+    const auto inf = std::numeric_limits<float>::infinity();
+    const auto nan = std::numeric_limits<float>::quiet_NaN();
+    const std::array inputs{-1000.0f, -8.0f, -3.0f,   -1.0f, -0.0f, 0.0f, 1.0f,
+                            3.0f,     8.0f,  1000.0f, -inf,  inf,   nan,  0.375f};
+    const std::array seeds{-1.0f, 0.25f,  -0.5f,  2.0f,  -0.0f,  1.0f, -1.25f,
+                           1.5f,  0.875f, -1.25f, -1.5f, -0.75f, 1.0f, 0.625f};
+    const Shape shape{2, 7};
+    for (auto dtype : kFloatDtypes) {
+        auto input = MakeTensor(device, dtype, shape, inputs)->RequiresGrad();
+        auto output = F::Sigmoid(input);
+        std::vector<float> reference;
+        for (const auto value : inputs) {
+            const auto quantized = Quantize(value, dtype);
+            reference.push_back(
+                Quantize(static_cast<float>(1.0 / (1.0 + std::exp(-static_cast<double>(quantized)))), dtype));
+        }
+        Check("Sigmoid forward finite and edge values", output, device, dtype, shape, reference);
+
+        // Backward consumes the saved, already quantized forward result.
+        const auto saved = Values(*output);
+        for (auto seed_dtype : kFloatDtypes) {
+            auto seed = MakeTensor(device, seed_dtype, shape, seeds);
+            const auto promoted = PromoteDataTypes(dtype, seed_dtype);
+            std::vector<float> grad;
+            for (size_t i = 0; i < saved.size(); ++i) {
+                grad.push_back(Quantize(Quantize(seeds[i], seed_dtype) * saved[i] * (1.0f - saved[i]), promoted));
+            }
+            if (dtype == seed_dtype) {
+                output->Backward(seed);
+                Check("Sigmoid autograd backward", input->grad(), device, dtype, shape, grad);
+                const auto dx = Values(*input->grad());
+                std::cout << "SIGMOID_EDGE dtype=" << kDataTypeToDesc.at(dtype) << " neg_inf_y=" << saved[10]
+                          << " pos_inf_y=" << saved[11] << " nan_y=" << saved[12] << " nan_dx=" << dx[12]
+                          << " zero_y=" << saved[4] << "/" << saved[5] << " signed_zero_dx=" << std::signbit(dx[4])
+                          << "/" << std::signbit(dx[10]) << std::endl;
+            } else {
+                auto dx = Dispatcher::Instance().Call<TensorPtr>({device.type(), "SigmoidBackward"}, output, seed);
+                Check(dtype == DataType::kBFLOAT16 ? "Sigmoid mixed y=BF16 dy=FP32" : "Sigmoid mixed y=FP32 dy=BF16",
+                      dx, device, promoted, shape, grad);
+            }
+        }
+
+        auto empty = std::make_shared<Tensor>(Shape{2, 0, 7}, dtype, device)->RequiresGrad();
+        auto empty_output = F::Sigmoid(empty);
+        Check("Sigmoid empty output", empty_output, device, dtype, {2, 0, 7}, {});
+        empty_output->Backward(std::make_shared<Tensor>(Shape{2, 0, 7}, dtype, device));
+        Check("Sigmoid empty gradient", empty->grad(), device, dtype, {2, 0, 7}, {});
+    }
+}
+
+void BenchmarkSigmoid(Device device) {
+    const Shape shape{32, 128, 256};
+    autograd::NoGradGuard no_grad;
+    for (auto dtype : kFloatDtypes) {
+        auto input = std::make_shared<Tensor>(shape, dtype, device);
+        auto seed = std::make_shared<Tensor>(shape, dtype, device);
+        input->Fill(-0.375f);
+        seed->Fill(0.625f);
+        auto saved = F::Sigmoid(input);
+        Measure(device, "SigmoidForward", dtype, "32x128x256", 0, [&] { return Tensors{F::Sigmoid(input)}; });
+        Measure(device, "SigmoidBackward", dtype, "32x128x256", 0, [&] {
+            return Tensors{Dispatcher::Instance().Call<TensorPtr>({device.type(), "SigmoidBackward"}, saved, seed)};
+        });
+    }
+}
+
 } // namespace
 
 void RunTransformerSmoke(infini_train::Device device, std::string_view mode) {
+    if (mode == "--transformer-sigmoid") {
+        CheckSigmoid(device);
+        return;
+    }
+    if (mode == "--transformer-sigmoid-bench") {
+        BenchmarkSigmoid(device);
+        return;
+    }
+    if (mode == "--transformer-bad-sigmoid-dtype") {
+        F::Sigmoid(std::make_shared<Tensor>(Shape{2, 2}, DataType::kINT32, device));
+        LOG(FATAL) << "Unsupported Sigmoid dtype was accepted";
+    }
     if (mode == "--transformer-moe-permute" || mode == "--transformer-moe-bench" || mode == "--transformer-mixtral-fp32"
         || mode == "--transformer-mixtral-bf16") {
         nn::parallel::global::InitAllEnv(1, 1, false, 1, 1, 1, 1);
