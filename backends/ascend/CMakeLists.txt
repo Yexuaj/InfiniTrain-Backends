@@ -43,6 +43,7 @@ add_library(infini_train_backend_ascend STATIC
   src/kernels/layernorm.cc
   src/kernels/softmax.cc
   src/kernels/cross_entropy.cc
+  src/kernels/routing.cc
   src/kernels/optimizer.cc
   src/kernels/slice.cc
   src/kernels/transpose.cc

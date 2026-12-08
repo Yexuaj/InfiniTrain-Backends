@@ -3,13 +3,16 @@ function(add_ascend_model_example model_name)
   set(model_dir "${INFINITRAIN_SOURCE_DIR}/example/${model_name}")
   set(common_dir "${INFINITRAIN_SOURCE_DIR}/example/common")
 
-  add_executable(${target_name}
+  set(model_sources
     "${model_dir}/main.cc"
     "${model_dir}/checkpoint_loader.cc"
     "${common_dir}/tiny_shakespeare_dataset.cc"
     "${common_dir}/utils.cc"
-    "${common_dir}/tokenizer.cc"
   )
+  if(NOT "${model_name}" STREQUAL "mixtral")
+    list(APPEND model_sources "${common_dir}/tokenizer.cc")
+  endif()
+  add_executable(${target_name} ${model_sources})
 
   # The upstream main() calls this registrar before validating --device.
   target_compile_definitions(${target_name} PRIVATE
@@ -25,3 +28,4 @@ endfunction()
 add_ascend_model_example(gpt2)
 add_ascend_model_example(llama3)
 add_ascend_model_example(qwen3)
+add_ascend_model_example(mixtral)

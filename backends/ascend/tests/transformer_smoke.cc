@@ -15,9 +15,13 @@
 #include <vector>
 
 #include "example/llama3/config.h"
+#include "example/mixtral/config.h"
 #include "example/qwen3/config.h"
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/autograd/linear.h"
+#include "infini_train/include/autograd/scatter.h"
+#include "infini_train/include/autograd/topk.h"
 #include "infini_train/include/common/hook.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dispatcher.h"
@@ -27,6 +31,8 @@
 #include "infini_train/include/nn/modules/loss.h"
 #include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/nn/modules/transformer/mlp.h"
+#include "infini_train/include/nn/modules/transformer/moe/moe_utils.h"
+#include "infini_train/include/nn/modules/transformer/moe/router.h"
 #include "infini_train/include/nn/modules/transformer/transformer.h"
 #include "infini_train/include/nn/modules/transformer/utils.h"
 #include "infini_train/include/nn/parallel/global.h"
@@ -852,9 +858,515 @@ void BenchmarkDenseMlp(Device device) {
     }
 }
 
+TensorPtr MakeIndices(Device device, const Shape &shape, std::span<const int64_t> values) {
+    Tensor cpu(shape, DataType::kINT64);
+    CHECK_EQ(cpu.NumElements(), values.size());
+    std::copy(values.begin(), values.end(), static_cast<int64_t *>(cpu.DataPtr()));
+    return std::make_shared<Tensor>(cpu.To(device));
+}
+
+std::vector<int64_t> ReadIndices(Tensor &tensor) {
+    CHECK(tensor.Dtype() == DataType::kINT64);
+    auto cpu = tensor.To(Device());
+    const auto *data = static_cast<const int64_t *>(cpu.DataPtr());
+    return {data, data + cpu.NumElements()};
+}
+
+std::vector<uint8_t> ReadRoutingMap(Tensor &tensor) {
+    CHECK(tensor.Dtype() == DataType::kBOOL);
+    auto cpu = tensor.To(Device());
+    const auto *data = static_cast<const bool *>(cpu.DataPtr());
+    return {data, data + cpu.NumElements()};
+}
+
+void CheckTopK(Device device) {
+    for (auto dtype : kFloatDtypes) {
+        const Shape dims{2, 5, 8};
+        std::vector<float> input(80);
+        for (size_t i = 0; i < input.size(); ++i) {
+            input[i] = i < 8 ? 1.0f : static_cast<float>(static_cast<int>((i * 7 + i / 8) % 5) - 2) / 8;
+        }
+        input[0] = -0.0f;
+        input[1] = 0.0f;
+        input[2] = input[3] = std::numeric_limits<float>::infinity();
+        input[8] = input[9] = -std::numeric_limits<float>::infinity();
+        for (int64_t dim : {1, -1}) {
+            const auto axis = dim == -1 ? 2 : 1;
+            const auto extent = dims[axis];
+            const auto inner = axis == 2 ? 1 : dims[2];
+            const auto outer = static_cast<int64_t>(input.size()) / (extent * inner);
+            for (bool largest : {true, false}) {
+                for (int64_t k : {int64_t{1}, int64_t{2}, extent}) {
+                    auto x = MakeTensor(device, dtype, dims, input)->RequiresGrad();
+                    auto result = std::make_shared<autograd::TopK>(k, dim, largest, true)->Apply({x});
+                    auto shape = dims;
+                    shape[axis] = k;
+                    CHECK(result[1]->Dims() == shape && result[1]->GetDevice() == device);
+                    CHECK(!result[1]->requires_grad());
+                    std::vector<float> expected(result[0]->NumElements()), seeds(expected.size()), dx(input.size());
+                    std::vector<int64_t> indices(expected.size());
+                    for (int64_t row = 0; row < outer; ++row) {
+                        for (int64_t lane = 0; lane < inner; ++lane) {
+                            std::vector<int64_t> order(extent);
+                            std::iota(order.begin(), order.end(), 0);
+                            auto index = [&](int64_t position) { return (row * extent + position) * inner + lane; };
+                            std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
+                                auto left = Quantize(input[index(a)], dtype);
+                                auto right = Quantize(input[index(b)], dtype);
+                                return largest ? left > right : left < right;
+                            });
+                            for (int64_t slot = 0; slot < k; ++slot) {
+                                const auto out = (row * k + slot) * inner + lane;
+                                indices[out] = order[slot];
+                                expected[out] = Quantize(input[index(order[slot])], dtype);
+                                seeds[out] = static_cast<float>(out % 11 + 1) / 8;
+                                dx[index(order[slot])] = seeds[out];
+                            }
+                        }
+                    }
+                    CHECK(ReadIndices(*result[1]) == indices)
+                        << "TopK indices differ for " << k << " axis " << dim << " largest " << largest;
+                    Check("TopK values and finite/inf ties", result[0], device, dtype, shape, expected, true);
+                    const auto actual = Values(*result[0]);
+                    for (size_t i = 0; i < actual.size(); ++i) {
+                        if (expected[i] == 0) {
+                            CHECK_EQ(std::signbit(actual[i]), std::signbit(expected[i]));
+                        }
+                    }
+                    result[0]->Backward(MakeTensor(device, dtype, shape, seeds));
+                    Check("TopK signed-axis gradient and zero fill", x->grad(), device, dtype, dims, dx, true);
+                }
+            }
+        }
+        const std::array edge{1.0f, std::numeric_limits<float>::quiet_NaN(), -1.0f, 0.0f};
+        auto nan_result = std::make_shared<autograd::TopK>(2)->Apply({MakeTensor(device, dtype, {4}, edge)});
+        const auto selected = ReadIndices(*nan_result[1]);
+        const auto values = Values(*nan_result[0]);
+        std::cout << "TOPK_NAN " << kDataTypeToDesc.at(dtype) << " indices=" << selected[0] << "," << selected[1]
+                  << " values=" << values[0] << "," << values[1] << std::endl;
+    }
+}
+
+void CheckScatterEquals(Device device) {
+    constexpr std::array<int64_t, 4> index{3, 1, 0, 2};
+    auto indices = MakeIndices(device, {2, 2}, index);
+    constexpr std::array inn{1.0f, -4.0f, 2.0f, 3.0f};
+    constexpr std::array out{0.0f, -4.0f, 0.0f, 1.0f, 2.0f, 0.0f, 3.0f, 0.0f};
+    constexpr std::array seed{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f};
+    constexpr std::array dx{4.0f, 2.0f, 5.0f, 7.0f};
+    for (auto dtype : kFloatDtypes) {
+        auto x = MakeTensor(device, dtype, {2, 2}, inn)->RequiresGrad();
+        auto y = std::make_shared<autograd::Scatter>(Shape{2, 4})->Apply({x, indices})[0];
+        Check("Scatter values and unwritten positions", y, device, dtype, {2, 4}, out, true);
+        y->Backward(MakeTensor(device, dtype, {2, 4}, seed));
+        Check("Scatter gather-gradient", x->grad(), device, dtype, {2, 2}, dx, true);
+        CHECK(!indices->grad());
+    }
+    constexpr std::array<int64_t, 4> a{4, -7, int64_t{1} << 50, (int64_t{1} << 50) + 1};
+    constexpr std::array<int64_t, 4> b{4, 1, (int64_t{1} << 50) + 1, (int64_t{1} << 50) + 1};
+    auto equals = MakeIndices(device, {2, 2}, a)->Equals(MakeIndices(device, {2, 2}, b));
+    CHECK(equals->GetDevice() == device && equals->Dims() == Shape({2, 2}));
+    CHECK(ReadIndices(*equals) == (std::vector<int64_t>{1, 0, 0, 1}));
+    auto flags = std::make_shared<Tensor>(equals->To(DataType::kBOOL));
+    auto mask = Dispatcher::Instance().Call<TensorPtr>({device.type(), "ScatterForward"}, flags, indices, Shape{2, 4});
+    CHECK(mask->GetDevice() == device && mask->Dims() == Shape({2, 4}));
+    CHECK(ReadRoutingMap(*mask) == (std::vector<uint8_t>{0, 0, 0, 1, 0, 0, 1, 0}));
+    std::cout << "PASS elementwise INT64 Equals and native BOOL Scatter" << std::endl;
+}
+
+void CheckRoutingRejections(Device device, std::string_view mode) {
+    auto x = std::make_shared<Tensor>(Shape{2, 2}, DataType::kFLOAT32, device);
+    auto ids = std::make_shared<Tensor>(Shape{2, 2}, DataType::kINT64, device);
+    auto wrong_dtype = std::make_shared<Tensor>(Shape{2, 2}, DataType::kINT32, device);
+    auto mask = std::make_shared<Tensor>(Shape{2, 4}, DataType::kBOOL, device);
+    auto &dispatch = Dispatcher::Instance();
+    const auto key = [&](const char *name) { return Dispatcher::KeyT{device.type(), name}; };
+    if (mode == "--transformer-moe-bad-scatter-rank") {
+        dispatch.Call<TensorPtr>(key("ScatterForward"), x, ids, Shape{4});
+    } else if (mode == "--transformer-moe-bad-scatter-shape") {
+        dispatch.Call<TensorPtr>(key("ScatterForward"), x, ids, Shape{3, 4});
+    } else if (mode == "--transformer-moe-bad-scatter-dtype") {
+        dispatch.Call<TensorPtr>(key("ScatterForward"), wrong_dtype, ids, Shape{2, 4});
+    } else if (mode == "--transformer-moe-bad-scatter-index") {
+        dispatch.Call<TensorPtr>(key("ScatterForward"), x, wrong_dtype, Shape{2, 4});
+    } else if (mode == "--transformer-moe-bad-scatter-grad") {
+        dispatch.Call<TensorPtr>(key("ScatterBackward"), mask, ids);
+    } else if (mode == "--transformer-moe-bad-equals-shape") {
+        ids->Equals(std::make_shared<Tensor>(Shape{1, 2}, DataType::kINT64, device));
+    } else if (mode == "--transformer-moe-bad-equals-dtype") {
+        ids->Equals(wrong_dtype);
+    } else if (mode == "--transformer-moe-bad-topk-k") {
+        std::make_shared<autograd::TopK>(3)->Apply({x});
+    } else if (mode == "--transformer-moe-bad-topk-axis") {
+        std::make_shared<autograd::TopK>(1, 2)->Apply({x});
+    } else if (mode == "--transformer-moe-bad-topk-unsorted") {
+        std::make_shared<autograd::TopK>(1, -1, true, false)->Apply({x});
+    } else if (mode == "--transformer-moe-bad-topk-dtype") {
+        std::make_shared<autograd::TopK>(1)->Apply({wrong_dtype});
+    } else {
+        LOG(FATAL) << "Unrecognized routing rejection case " << mode;
+    }
+    LOG(FATAL) << "Unsupported routing input was accepted";
+}
+
+nn::TransformerConfig SmallMixtralConfig() {
+    auto config = mixtral::TinyMixtralConfig();
+    config.block_size = 32;
+    config.vocab_size = 256;
+    config.original_vocab_size = 256;
+    config.n_layer = 1;
+    config.n_embd = 128;
+    config.moe_config->moe_ffn_hidden_size = 256;
+    mixtral::SanitizeTinyMixtralConfig(config);
+    return config;
+}
+
+void CheckMoEPermutation(Device device) {
+    auto config = SmallMixtralConfig();
+    config.n_embd = 8;
+    const std::array<float, 32> logits{4, 2, 0, -1, -2, -3, -4, -5, 3, -5, 2, -2, -3, -4, -5, -6,
+                                       2, 4, 1, -1, -2, -3, -4, -5, 1, 0,  4, -1, -2, -3, -4, -5};
+    constexpr std::array<float, 8> tokens{1, 2, 3, 4, 5, 6, 7, 8}, seed{1, -1, 2, 0.5f, 3, 4, -2, 2};
+    constexpr std::array<float, 8> factors{1, 1, 1, 1, 2, 2, 4, 4};
+    constexpr std::array<float, 64> identity = [] {
+        std::array<float, 64> result{};
+        for (int i = 0; i < 8; ++i) { result[i * 8 + i] = 1; }
+        return result;
+    }();
+    const std::vector<uint8_t> expected_map{1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0,
+                                            1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0};
+    auto run = [&](Device where) {
+        auto router = std::make_shared<nn::moe::TopKRouter>(config);
+        router->To(where);
+        auto weight = router->parameter("weight");
+        weight->CopyFrom(MakeTensor(where, DataType::kFLOAT32, {8, 8}, identity));
+        auto routing = (*router)({MakeTensor(where, DataType::kFLOAT32, {4, 8}, logits)});
+        CHECK(routing[1]->Dims() == Shape({4, 8}) && routing[1]->GetDevice() == where);
+        CHECK(ReadRoutingMap(*routing[1]) == expected_map);
+        auto prob = Values(*routing[0]);
+        for (int i = 0; i < 4; ++i) {
+            float sum = 0;
+            for (int j = 0; j < 8; ++j) {
+                const auto p = prob[i * 8 + j];
+                if (expected_map[i * 8 + j]) {
+                    CHECK_GT(p, 0);
+                    sum += p;
+                } else {
+                    CHECK_EQ(p, 0.0f);
+                }
+            }
+            CHECK_LE(std::abs(sum - 1.0f), 1e-6f);
+        }
+        auto x = MakeTensor(where, DataType::kFLOAT32, {4, 2}, tokens)->RequiresGrad();
+        const auto perm = nn::moe::Permute(x, routing[0], routing[1]);
+        CHECK(ReadIndices(*perm.metadata.tokens_per_expert) == (std::vector<int64_t>{4, 2, 2, 0, 0, 0, 0, 0}));
+        CHECK(perm.metadata.tokens_per_expert->GetDevice().IsCPU());
+        CHECK(ReadIndices(*perm.metadata.sorted_indices) == (std::vector<int64_t>{0, 1, 2, 3, 0, 2, 1, 3}));
+        CHECK(ReadIndices(*perm.metadata.selected_probs_indices)
+              == (std::vector<int64_t>{0, 8, 16, 24, 1, 17, 10, 26}));
+        auto weighted = perm.permuted_input * MakeTensor(where, DataType::kFLOAT32, {8, 1}, factors)
+                      * perm.permuted_probs->View({8, 1});
+        auto result = nn::moe::Unpermute(weighted, perm.metadata, {4, 2});
+        result->Backward(MakeTensor(where, DataType::kFLOAT32, {4, 2}, seed));
+        return Tensors{routing[0], perm.permuted_input, perm.permuted_probs, result, x->grad(), weight->grad()};
+    };
+    auto cpu = run(Device());
+    auto npu = run(device);
+    constexpr std::array names{"Probabilities",          "Expert-major hidden",     "Expert-major weights",
+                               "Unpermute weighted sum", "Repeated token gradient", "Router gradient"};
+    for (size_t i = 0; i < names.size(); ++i) {
+        Check(names[i], npu[i], device, DataType::kFLOAT32, cpu[i]->Dims(), Values(*cpu[i]), false, false);
+    }
+    std::cout << "PASS per-token route map and expert counts 4,2,2,0,0,0,0,0" << std::endl;
+}
+
+void CheckMixtralTraining(Device device, DataType dtype) {
+    const auto config = SmallMixtralConfig();
+    const bool bf16 = dtype == DataType::kBFLOAT16;
+    std::array<int64_t, 32> tokens, targets;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = (19 * i + 7) % 256;
+        targets[i] = (19 * (i + 1) + 7) % 256;
+    }
+
+    DenseReference reference;
+    std::vector<uint8_t> reference_map;
+    auto run = [&](Device where, size_t warmups, size_t samples) {
+        const auto cpu = where.IsCPU();
+        const auto compute = cpu ? DataType::kFLOAT32 : dtype;
+        auto model = std::make_shared<nn::TransformerModel>(config);
+        auto params = model->NamedParameters();
+        DenseReference initial;
+        for (size_t p = 0; p < params.size(); ++p) {
+            const auto &[name, weight] = params[p];
+            auto *data = static_cast<float *>(weight->DataPtr());
+            for (size_t j = 0; j < weight->NumElements(); ++j) {
+                const float offset = weight->Dims().size() == 1 ? 1.0f : 0.0f;
+                auto value = offset + static_cast<float>(static_cast<int>((17 * j + 13 * p) % 127) - 63) / 4096;
+                if (name.ends_with(".wte.weight")) {
+                    value = 0.25f + static_cast<float>(static_cast<int>((17 * j) % 15) - 7) / 512;
+                } else if (name.ends_with(".router.weight")) {
+                    const size_t expert = j / config.n_embd;
+                    value = expert == 0 ? 1.0f / 128 : expert == 1 ? 1.0f / 256 : 0.0f;
+                }
+                data[j] = value;
+            }
+            if (cpu && bf16 && weight->Dims().size() == 2) {
+                auto rounded = std::make_shared<Tensor>(weight->To(DataType::kBFLOAT16));
+                auto quantized = rounded->To(DataType::kFLOAT32);
+                CHECK_EQ(std::memcmp(weight->DataPtr(), quantized.DataPtr(), weight->SizeInBytes()), 0);
+                weight->CopyFrom(quantized);
+            }
+            initial.emplace(name, Values(*weight));
+        }
+        model->To(where);
+        params = model->NamedParameters();
+        optimizers::Adam adam(params, 1e-4f);
+        auto x = MakeIndices(where, {2, 16}, tokens);
+        auto y = MakeIndices(where, {2, 16}, targets);
+        auto loss_fn = std::make_shared<nn::CrossEntropyLoss>();
+        auto &moe
+            = model->mutable_module("transformer")->mutable_module("h")->mutable_module("0")->mutable_module("mlp");
+        auto &router = moe->mutable_module("router");
+        const auto router_param = std::find_if(
+            params.begin(), params.end(), [](const auto &param) { return param.first.ends_with(".router.weight"); });
+        CHECK(router_param != params.end());
+        auto router_initial = MakeTensor(where, DataType::kFLOAT32, {8, 128}, initial.at(router_param->first));
+        TensorPtr routing_input, probs, map, counts;
+        auto route_hook = router->RegisterForwardPostHook([&](auto *, const auto &input, const auto &output) {
+            routing_input = input.at(0);
+            probs = output.at(0);
+            map = output.at(1);
+        });
+        auto expert_hook = moe->mutable_module("experts")->RegisterForwardPreHook(
+            [&](auto *, const auto &input) { counts = input.at(1); });
+        auto *runtime = core::GetDeviceGuardImpl(where.type());
+        auto *stream = runtime->GetStream(where);
+        runtime->SynchronizeStream(stream);
+        std::vector<double> timings;
+        for (size_t step = 0; step <= warmups + samples; ++step) {
+            const bool trace = !cpu && step <= 1;
+            if (trace) {
+                std::cout << "BEGIN MixtralStep " << (step == 0 ? "cold" : "hot") << std::endl;
+            }
+            const auto begin = std::chrono::steady_clock::now();
+            adam.ZeroGrad();
+            TensorPtr loss;
+            {
+                AutocastGuard autocast(where.type(), compute);
+                auto out = (*model)({x})[0];
+                CHECK(out->Dtype() == compute && out->Dims() == Shape({2, 16, 256}));
+                loss = (*loss_fn)({out, y})[0];
+                loss->Backward();
+            }
+            nn::parallel::FinalizeModelGrads({model});
+            adam.Step();
+            runtime->SynchronizeStream(stream);
+            const auto us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - begin).count();
+            if (trace) {
+                std::cout << "END" << std::endl;
+            }
+            CHECK(loss->Dtype() == DataType::kFLOAT32 && loss->Dims().empty());
+            const auto loss_value = Values(*loss).at(0);
+            CHECK(std::isfinite(loss_value));
+            if (!cpu) {
+                const auto [used, reserved] = runtime->GetMemPoolPeakMB(where);
+                std::cout << "TRAIN step=" << step + 1 << " loss=" << loss_value << " complete_us=" << us
+                          << " active_mib=" << used << " reserved_mib=" << reserved << std::endl;
+            }
+            if (step > warmups) {
+                timings.push_back(us);
+            }
+            if (step != 0) {
+                continue;
+            }
+
+            route_hook->Remove();
+            expert_hook->Remove();
+            CHECK(map->GetDevice() == where && map->Dims() == Shape({2, 16, 8}) && map->Dtype() == DataType::kBOOL);
+            CHECK(counts->GetDevice().IsCPU());
+            CHECK(ReadIndices(*counts) == (std::vector<int64_t>{32, 32, 0, 0, 0, 0, 0, 0}));
+            const auto actual_map = ReadRoutingMap(*map);
+            for (size_t i = 0; i < actual_map.size(); ++i) { CHECK_EQ(actual_map[i], i % 8 < 2); }
+            autograd::NoGradGuard no_grad;
+            AutocastGuard autocast(where.type(), compute);
+            const auto logits = std::make_shared<autograd::Linear>()->Apply({routing_input, router_initial})[0];
+            CHECK(logits->Dtype() == compute && logits->Dims() == map->Dims());
+            const auto scores = Values(*logits);
+            const auto compare = [&](const std::string &name, const TensorPtr &value, DataType expected_dtype) {
+                if (cpu) {
+                    reference.emplace(name, Values(*value));
+                } else {
+                    Check(name, value, where, expected_dtype, value->Dims(), reference.at(name), false, false, bf16);
+                }
+            };
+            compare("loss", loss, DataType::kFLOAT32);
+            compare("route.probabilities", probs, compute);
+            if (cpu) {
+                reference_map = actual_map;
+                reference.emplace("router.logits", scores);
+                std::cout << "CPU_REFERENCE loss=" << loss_value << std::endl;
+            } else {
+                CHECK(actual_map == reference_map);
+                const auto &expected = reference.at("router.logits");
+                float min_margin = std::numeric_limits<float>::max(), max_error = 0, min_slack = min_margin;
+                for (size_t token = 0; token < tokens.size(); ++token) {
+                    const auto offset = token * 8;
+                    std::array<float, 8> ordered;
+                    std::copy_n(expected.begin() + offset, 8, ordered.begin());
+                    std::ranges::sort(ordered, std::greater<>());
+                    const float margin = ordered[1] - ordered[2];
+                    float error = 0;
+                    for (size_t e = 0; e < 8; ++e) {
+                        error = std::max(error, std::abs(expected[offset + e] - scores[offset + e]));
+                    }
+                    CHECK_GT(margin, 2 * error) << "token " << token;
+                    min_margin = std::min(min_margin, margin);
+                    max_error = std::max(max_error, error);
+                    min_slack = std::min(min_slack, margin - 2 * error);
+                }
+                std::cout << "ROUTE min_margin=" << min_margin << " max_logits_error=" << max_error
+                          << " min_margin_minus_2err=" << min_slack << " map_matches=32/32" << std::endl;
+            }
+            size_t empty_parameters = 0, trained = 0;
+            for (const auto &[name, weight] : params) {
+                CHECK(weight->Dtype() == DataType::kFLOAT32);
+                const auto marker = name.find(".expert_");
+                const bool expert = marker != std::string::npos;
+                const auto after = Values(*weight);
+                if (expert && name[marker + 8] >= '2') {
+                    CHECK(!weight->grad()) << name;
+                    CHECK(after == initial.at(name));
+                    ++empty_parameters;
+                } else {
+                    CHECK(weight->grad()) << name;
+                    compare("grad:" + name, weight->grad(), DataType::kFLOAT32);
+                    compare("updated:" + name, weight, DataType::kFLOAT32);
+                    const auto &before = initial.at(name);
+                    float max_update = 0;
+                    double dot = 0, delta_sq = 0, ref_sq = 0;
+                    for (size_t j = 0; j < after.size(); ++j) {
+                        const auto delta = after[j] - before[j];
+                        max_update = std::max(max_update, std::abs(delta));
+                        if (!cpu) {
+                            const auto ref_delta = reference.at("updated:" + name)[j] - before[j];
+                            dot += delta * ref_delta;
+                            delta_sq += delta * delta;
+                            ref_sq += ref_delta * ref_delta;
+                        }
+                    }
+                    CHECK_GT(max_update, 0.0f) << name;
+                    if (!cpu && (expert || name.ends_with(".router.weight"))) {
+                        const auto grad = Values(*weight->grad());
+                        const auto cosine = dot / std::sqrt(delta_sq * ref_sq);
+                        CHECK_GT(cosine, 0.9) << name;
+                        std::cout << "EXPERT_UPDATE " << name << " max_delta=" << max_update << " grad_l2="
+                                  << std::sqrt(std::inner_product(grad.begin(), grad.end(), grad.begin(), 0.0))
+                                  << " update_cosine=" << cosine << std::endl;
+                    }
+                    if (expert) {
+                        ++trained;
+                    }
+                }
+            }
+            CHECK_EQ(empty_parameters, 12);
+            CHECK_EQ(trained, 4);
+            std::cout << "PASS 2 trained experts and 6 untouched experts" << std::endl;
+            routing_input.reset();
+            probs.reset();
+            map.reset();
+            counts.reset();
+        }
+        auto state = adam.StateDict();
+        CHECK_EQ(*static_cast<const int64_t *>(state.at("adam.t")->DataPtr()), 1 + warmups + samples);
+        for (const auto &[name, weight] : params) {
+            const auto marker = name.find(".expert_");
+            const bool unused = marker != std::string::npos && name[marker + 8] >= '2';
+            for (const auto *prefix : {"adam.m.", "adam.v."}) {
+                auto moment = state.at(prefix + name);
+                CHECK(moment->Dtype() == DataType::kFLOAT32 && moment->Dims() == weight->Dims()
+                      && moment->GetDevice() == where);
+                if (unused) {
+                    const auto values = Values(*moment);
+                    CHECK(std::all_of(values.begin(), values.end(), [](float value) { return value == 0.0f; }));
+                }
+            }
+            if (unused) {
+                CHECK(!weight->grad() && Values(*weight) == initial.at(name));
+            }
+        }
+        if (!cpu) {
+            std::ranges::sort(timings);
+            std::cout << "TRAIN_BENCH median_us=" << (timings[9] + timings[10]) / 2 << " p95_us=" << timings[18]
+                      << " warmups=" << warmups << " samples=" << samples << std::endl;
+        }
+    };
+    std::cout << "MIXTRAL dtype=" << kDataTypeToDesc.at(dtype) << " B=2 T=16 C=128 experts=8 topk=2" << std::endl;
+    run(Device(), 0, 0);
+    run(device, 5, 20);
+}
+
+void BenchmarkMoERouting(Device device) {
+    autograd::NoGradGuard no_grad;
+    const auto fill = [&](Shape shape, DataType type, float value) {
+        auto tensor = std::make_shared<Tensor>(shape, type, device);
+        tensor->Fill(value);
+        return tensor;
+    };
+    auto topk = std::make_shared<autograd::TopK>(2);
+    for (auto dtype : kFloatDtypes) {
+        const auto bytes = kDataTypeToSize.at(dtype);
+        auto logits = fill({131072, 8}, dtype, 0.5f);
+        Measure(device, "TopK", dtype, "131072x8,k=2", 0, [&] { return topk->Apply({logits}); });
+        Measure(device, "RouterScores", dtype, "131072x8,k=2", 131072 * 2 * (2 * bytes + 18), [&] {
+            return nn::moe::TopkRoutingWithScoreFunction(logits, 2, false, std::nullopt,
+                                                         nn::MoEConfig::RouterScoreFunction::kSoftmax);
+        });
+    }
+    auto wide = fill({1024, 4096}, DataType::kFLOAT32, 0.5f);
+    Measure(device, "TopK", DataType::kFLOAT32, "1024x4096,k=32", 0,
+            [&] { return std::make_shared<autograd::TopK>(32)->Apply({wide}); });
+    auto logits = fill({1024, 8}, DataType::kFLOAT32, 0.5f);
+    auto routes = nn::moe::TopkRoutingWithScoreFunction(logits, 2, false, std::nullopt,
+                                                        nn::MoEConfig::RouterScoreFunction::kSoftmax);
+    auto hidden = fill({1024, 1024}, DataType::kFLOAT32, 1.0f);
+    Measure(device, "BuildPermutationMetadata", DataType::kINT64, "1024x8,k=2", 0, [&] {
+        auto meta = nn::moe::BuildPermutationMetadata(routes[1]);
+        return Tensors{meta.sorted_indices, meta.expanded_sorted_indices, meta.selected_probs_indices};
+    });
+    Measure(device, "Permute", DataType::kFLOAT32, "1024x1024,k=2", (3 * 2048 + 2048 * 1024) * sizeof(int64_t), [&] {
+        auto perm = nn::moe::Permute(hidden, routes[0], routes[1]);
+        return Tensors{perm.permuted_input, perm.permuted_probs};
+    });
+}
+
 } // namespace
 
 void RunTransformerSmoke(infini_train::Device device, std::string_view mode) {
+    if (mode == "--transformer-moe-permute" || mode == "--transformer-moe-bench" || mode == "--transformer-mixtral-fp32"
+        || mode == "--transformer-mixtral-bf16") {
+        nn::parallel::global::InitAllEnv(1, 1, false, 1, 1, 1, 1);
+        if (mode == "--transformer-moe-permute") {
+            CheckMoEPermutation(device);
+        } else if (mode == "--transformer-moe-bench") {
+            BenchmarkMoERouting(device);
+        } else {
+            CheckMixtralTraining(device, mode.ends_with("-bf16") ? DataType::kBFLOAT16 : DataType::kFLOAT32);
+        }
+        return;
+    }
+    if (mode == "--transformer-moe-topk") {
+        CheckTopK(device);
+        return;
+    }
+    if (mode == "--transformer-moe-scatter") {
+        CheckScatterEquals(device);
+        return;
+    }
+    if (mode.starts_with("--transformer-moe-bad-")) {
+        CheckRoutingRejections(device, mode);
+        return;
+    }
     if (mode == "--transformer-llama3-fp32" || mode == "--transformer-llama3-bf16" || mode == "--transformer-qwen3-fp32"
         || mode == "--transformer-qwen3-bf16") {
         nn::parallel::global::InitAllEnv(1, 1, false, 1, 1, 1, 1);
