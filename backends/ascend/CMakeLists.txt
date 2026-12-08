@@ -39,9 +39,11 @@ add_library(infini_train_backend_ascend STATIC
   src/kernels/linear.cc
   src/kernels/embedding.cc
   src/kernels/elementwise.cc
+  src/kernels/swiglu.cc
   src/kernels/layernorm.cc
   src/kernels/softmax.cc
   src/kernels/cross_entropy.cc
+  src/kernels/routing.cc
   src/kernels/optimizer.cc
   src/kernels/slice.cc
   src/kernels/transpose.cc
@@ -82,7 +84,7 @@ link_infini_train_exe(infini_train_backend_ascend_executable
 )
 
 # Standalone hardware smoke program, built explicitly on request.
-add_executable(ascend_smoke EXCLUDE_FROM_ALL tests/smoke.cc)
+add_executable(ascend_smoke EXCLUDE_FROM_ALL tests/smoke.cc tests/transformer_smoke.cc)
 target_link_libraries(ascend_smoke PRIVATE InfiniTrain::Backend::AscendExecutable)
 
 # Model examples reuse upstream sources with the Ascend registration callback.

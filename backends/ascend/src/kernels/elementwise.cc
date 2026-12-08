@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "aclnnop/aclnn_add.h"
+#include "aclnnop/aclnn_cos.h"
 #include "aclnnop/aclnn_div.h"
 #include "aclnnop/aclnn_exp.h"
 #include "aclnnop/aclnn_log.h"
@@ -13,6 +14,10 @@
 #include "aclnnop/aclnn_neg.h"
 #include "aclnnop/aclnn_pow.h"
 #include "aclnnop/aclnn_reciprocal.h"
+#include "aclnnop/aclnn_rsqrt.h"
+#include "aclnnop/aclnn_sigmoid.h"
+#include "aclnnop/aclnn_sigmoid_backward.h"
+#include "aclnnop/aclnn_sin.h"
 #include "aclnnop/aclnn_sub.h"
 #include "aclnnop/aclnn_tanh.h"
 #include "aclnnop/aclnn_tanh_backward.h"
@@ -241,7 +246,7 @@ std::shared_ptr<Tensor> LogForward(const std::shared_ptr<Tensor> &input) {
     return UnaryForward<aclnnLogGetWorkspaceSize, aclnnLog>(input);
 }
 
-void CheckBackwardDtype(const char *op, DataType dtype) {
+void CheckFloatDtype(const char *op, DataType dtype) {
     CHECK(dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16)
         << op << " received " << kDataTypeToDesc.at(dtype) << "; Ascend supports FP32 and BF16";
 }
@@ -249,8 +254,77 @@ void CheckBackwardDtype(const char *op, DataType dtype) {
 void CheckUnaryBackward(const char *op, const Tensor &dy, const Tensor &saved) {
     CHECK(dy.GetDevice() == saved.GetDevice()) << op << " requires tensors on the same device";
     CHECK(dy.Dims() == saved.Dims()) << op << " gradient shape must match the forward output";
-    CheckBackwardDtype(op, dy.Dtype());
-    CheckBackwardDtype(op, saved.Dtype());
+    CheckFloatDtype(op, dy.Dtype());
+    CheckFloatDtype(op, saved.Dtype());
+}
+
+std::shared_ptr<Tensor> ReciprocalForward(const std::shared_ptr<Tensor> &input) {
+    CheckFloatDtype("ReciprocalForward", input->Dtype());
+    core::DeviceGuard guard(input->GetDevice());
+    return UnaryForward<aclnnReciprocalGetWorkspaceSize, aclnnReciprocal>(input);
+}
+
+std::shared_ptr<Tensor> SinForward(const std::shared_ptr<Tensor> &input) {
+    CHECK(input->Dtype() == DataType::kFLOAT32)
+        << "SinForward got " << kDataTypeToDesc.at(input->Dtype()) << ", supports FP32";
+    core::DeviceGuard guard(input->GetDevice());
+    return UnaryForward<aclnnSinGetWorkspaceSize, aclnnSin>(input);
+}
+
+std::shared_ptr<Tensor> CosForward(const std::shared_ptr<Tensor> &input) {
+    CHECK(input->Dtype() == DataType::kFLOAT32)
+        << "CosForward got " << kDataTypeToDesc.at(input->Dtype()) << ", supports FP32";
+    core::DeviceGuard guard(input->GetDevice());
+    return UnaryForward<aclnnCosGetWorkspaceSize, aclnnCos>(input);
+}
+
+std::shared_ptr<Tensor> SigmoidForward(const std::shared_ptr<Tensor> &input) {
+    CheckFloatDtype("SigmoidForward", input->Dtype());
+    core::DeviceGuard guard(input->GetDevice());
+    return UnaryForward<aclnnSigmoidGetWorkspaceSize, aclnnSigmoid>(input);
+}
+
+std::shared_ptr<Tensor> SigmoidBackward(const std::shared_ptr<Tensor> &output, const std::shared_ptr<Tensor> &dy) {
+    CheckUnaryBackward("SigmoidBackward", *dy, *output);
+    const auto device = output->GetDevice();
+    const auto dtype = PromoteDataTypes(dy->Dtype(), output->Dtype());
+    core::DeviceGuard guard(device);
+    auto dx = std::make_shared<Tensor>(output->Dims(), dtype, device);
+    if (dx->NumElements() == 0) {
+        return dx;
+    }
+
+    auto y = CastIfNeeded(output, dtype);
+    auto seed = CastIfNeeded(dy, dtype);
+    auto saved = DescribeContiguousTensor(*y);
+    auto grad_output = DescribeContiguousTensor(*seed);
+    auto grad_input = DescribeContiguousTensor(*dx);
+    RunOperator(
+        device,
+        [&](uint64_t *size, aclOpExecutor **executor) {
+            return aclnnSigmoidBackwardGetWorkspaceSize(grad_output.get(), saved.get(), grad_input.get(), size,
+                                                        executor);
+        },
+        aclnnSigmoidBackward);
+    return dx;
+}
+
+std::shared_ptr<Tensor> RsqrtForward(const std::shared_ptr<Tensor> &input) {
+    CheckFloatDtype("RsqrtForward", input->Dtype());
+    core::DeviceGuard guard(input->GetDevice());
+    return UnaryForward<aclnnRsqrtGetWorkspaceSize, aclnnRsqrt>(input);
+}
+
+std::shared_ptr<Tensor> RsqrtBackward(const std::shared_ptr<Tensor> &dy, const std::shared_ptr<Tensor> &input) {
+    CheckUnaryBackward("RsqrtBackward", *dy, *input);
+    core::DeviceGuard guard(dy->GetDevice());
+    const auto dtype = PromoteDataTypes(dy->Dtype(), input->Dtype());
+    auto x = CastIfNeeded(input, dtype);
+    // Match the MACA multiplication order, including its non-finite behavior.
+    auto reciprocal = UnaryForward<aclnnReciprocalGetWorkspaceSize, aclnnReciprocal>(x);
+    auto rsqrt = UnaryForward<aclnnRsqrtGetWorkspaceSize, aclnnRsqrt>(x);
+    auto derivative = MulScalarForward(MulForward(reciprocal, rsqrt), -0.5f);
+    return MulForward(CastIfNeeded(dy, dtype), derivative);
 }
 
 std::shared_ptr<Tensor> ExpBackward(const std::shared_ptr<Tensor> &dy, const std::shared_ptr<Tensor> &output) {
@@ -276,9 +350,9 @@ DivBackward(const std::shared_ptr<Tensor> &dy, const std::shared_ptr<Tensor> &a,
     const auto device = a->GetDevice();
     CHECK(dy->GetDevice() == device && b->GetDevice() == device) << "DivBackward requires tensors on the same device";
     CHECK(dy->Dims() == a->Dims()) << "DivBackward gradient shape must match the forward output";
-    CheckBackwardDtype("DivBackward", dy->Dtype());
-    CheckBackwardDtype("DivBackward", a->Dtype());
-    CheckBackwardDtype("DivBackward", b->Dtype());
+    CheckFloatDtype("DivBackward", dy->Dtype());
+    CheckFloatDtype("DivBackward", a->Dtype());
+    CheckFloatDtype("DivBackward", b->Dtype());
     const auto aligned_b_dims = AlignBroadcastShape(a->Dims(), b->Dims());
     const auto dtype = PromoteDataTypes(a->Dtype(), b->Dtype());
     core::DeviceGuard guard(device);
@@ -473,6 +547,13 @@ REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, MulForward, MulForward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, MulBackward, MulBackward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, MulScalarForward, MulScalarForward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, MulScalarBackward, MulScalarBackward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, ReciprocalForward, ReciprocalForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, SinForward, SinForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, CosForward, CosForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, SigmoidForward, SigmoidForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, SigmoidBackward, SigmoidBackward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, RsqrtForward, RsqrtForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, RsqrtBackward, RsqrtBackward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, PowForward, PowForward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, PowBackward, PowBackward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, TanhForward, TanhForward)

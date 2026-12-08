@@ -7,6 +7,8 @@
 
 #include "aclnnop/aclnn_copy.h"
 #include "aclnnop/aclnn_slice_v2.h"
+#include "aclnnop/aclnn_split_tensor.h"
+#include "aclnnop/aclnn_stack.h"
 
 #include "infini_train/include/dispatcher.h"
 #include "kernels/aclnn_utils.h"
@@ -179,6 +181,112 @@ std::shared_ptr<Tensor> SplitBackward(const std::vector<int64_t> &shape, int64_t
     return grad;
 }
 
+using AclTensorList = std::unique_ptr<aclTensorList, decltype(&aclDestroyTensorList)>;
+
+AclTensorList DescribeTensorList(const std::vector<std::shared_ptr<Tensor>> &tensors) {
+    std::vector<AclTensor> owned;
+    std::vector<const aclTensor *> raw;
+    owned.reserve(tensors.size());
+    raw.reserve(tensors.size());
+    for (const auto &tensor : tensors) {
+        owned.push_back(DescribeContiguousTensor(*tensor));
+        raw.push_back(owned.back().get());
+    }
+
+    AclTensorList list(aclCreateTensorList(raw.data(), raw.size()), aclDestroyTensorList);
+    CHECK(list != nullptr) << aclGetRecentErrMsg();
+    // The successful list constructor takes ownership of the tensor descriptors.
+    for (auto &desc : owned) { desc.release(); }
+    return list;
+}
+
+int64_t StackAxis(int64_t dim, int64_t output_rank) {
+    const auto axis = dim < 0 ? dim + output_rank : dim;
+    CHECK_GE(axis, 0) << "Stack axis out of range";
+    CHECK_LT(axis, output_rank) << "Stack axis out of range";
+    return axis;
+}
+
+void CheckStackDtype(const char *op, DataType dtype) {
+    CHECK(dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16)
+        << op << " got " << kDataTypeToDesc.at(dtype) << ", supports FP32 and BF16";
+}
+
+std::shared_ptr<Tensor> StackForward(const std::vector<std::shared_ptr<Tensor>> &inputs, int64_t dim) {
+    CHECK(!inputs.empty()) << "StackForward requires at least one input";
+    const auto &first = *inputs.front();
+    const auto device = first.GetDevice();
+    const auto dtype = first.Dtype();
+    CheckStackDtype("StackForward", dtype);
+    const auto &input_dims = first.Dims();
+    for (const auto &input : inputs) {
+        CHECK(input->Dims() == input_dims && input->Dtype() == dtype && input->GetDevice() == device)
+            << "StackForward inputs must have identical shapes, dtypes and devices";
+    }
+
+    auto shape = input_dims;
+    const auto axis = StackAxis(dim, static_cast<int64_t>(shape.size()) + 1);
+    shape.insert(shape.begin() + axis, static_cast<int64_t>(inputs.size()));
+    core::DeviceGuard guard(device);
+    auto output = std::make_shared<Tensor>(shape, dtype, device);
+    if (output->NumElements() == 0) {
+        return output;
+    }
+
+    // DescribeContiguousTensor presents scalar inputs to ACLNN as rank-one.
+    if (input_dims.empty()) {
+        shape.push_back(1);
+    }
+    Tensor view(*output, 0, shape);
+    auto input_list = DescribeTensorList(inputs);
+    auto out = DescribeContiguousTensor(view);
+    RunOperator(
+        device,
+        [&](uint64_t *size, aclOpExecutor **executor) {
+            return aclnnStackGetWorkspaceSize(input_list.get(), axis, out.get(), size, executor);
+        },
+        aclnnStack);
+    return output;
+}
+
+std::vector<std::shared_ptr<Tensor>> StackBackward(const std::vector<int64_t> &input_dims, int64_t dim,
+                                                   const std::shared_ptr<Tensor> &dy) {
+    const auto dtype = dy->Dtype();
+    CheckStackDtype("StackBackward", dtype);
+    const auto &shape = dy->Dims();
+    CHECK_EQ(shape.size(), input_dims.size() + 1);
+    const auto axis = StackAxis(dim, static_cast<int64_t>(shape.size()));
+    auto part_dims = shape;
+    const auto count = shape[axis];
+    CHECK_GT(count, 0);
+    part_dims.erase(part_dims.begin() + axis);
+    CHECK(part_dims == input_dims) << "StackBackward gradient shape must match the stacked inputs";
+
+    const auto device = dy->GetDevice();
+    core::DeviceGuard guard(device);
+    std::vector<std::shared_ptr<Tensor>> parts;
+    parts.reserve(count);
+    part_dims.insert(part_dims.begin() + axis, 1);
+    for (int64_t index = 0; index < count; ++index) {
+        parts.push_back(std::make_shared<Tensor>(part_dims, dtype, device));
+    }
+    if (dy->NumElements() != 0) {
+        auto grad = DescribeContiguousTensor(*dy);
+        auto output_list = DescribeTensorList(parts);
+        RunOperator(
+            device,
+            [&](uint64_t *size, aclOpExecutor **executor) {
+                return aclnnSplitTensorGetWorkspaceSize(grad.get(), 1, axis, output_list.get(), size, executor);
+            },
+            aclnnSplitTensor);
+    }
+
+    for (auto &part : parts) { part = std::make_shared<Tensor>(*part, 0, input_dims); }
+    return parts;
+}
+
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, StackForward, StackForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, StackBackward, StackBackward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, SliceForward, SliceForward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, SliceBackward, SliceBackward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, SplitForward, SplitForward)
