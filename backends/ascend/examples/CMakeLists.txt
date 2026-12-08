@@ -1,21 +1,27 @@
-set(gpt2_dir "${INFINITRAIN_SOURCE_DIR}/example/gpt2")
-set(common_dir "${INFINITRAIN_SOURCE_DIR}/example/common")
+function(add_ascend_model_example model_name)
+  set(target_name "ascend_${model_name}")
+  set(model_dir "${INFINITRAIN_SOURCE_DIR}/example/${model_name}")
+  set(common_dir "${INFINITRAIN_SOURCE_DIR}/example/common")
 
-# Reuse the upstream GPT-2 entry point and its supporting sources.
-add_executable(ascend_gpt2
-  "${gpt2_dir}/main.cc"
-  "${gpt2_dir}/checkpoint_loader.cc"
-  "${common_dir}/tiny_shakespeare_dataset.cc"
-  "${common_dir}/utils.cc"
-  "${common_dir}/tokenizer.cc"
-)
+  add_executable(${target_name}
+    "${model_dir}/main.cc"
+    "${model_dir}/checkpoint_loader.cc"
+    "${common_dir}/tiny_shakespeare_dataset.cc"
+    "${common_dir}/utils.cc"
+    "${common_dir}/tokenizer.cc"
+  )
 
-# The upstream main() calls this registrar before validating --device.
-target_compile_definitions(ascend_gpt2 PRIVATE
-  INFINITRAIN_EXAMPLE_EXTERNAL_BACKEND_HEADER=\"infini_train_ascend/backend.h\"
-  INFINITRAIN_EXAMPLE_EXTERNAL_BACKEND_REGISTRAR=infini_train::ascend::RegisterBackend
-)
-target_link_libraries(ascend_gpt2 PRIVATE InfiniTrain::Backend::AscendExecutable)
-set_target_properties(ascend_gpt2 PROPERTIES
-  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
-)
+  # The upstream main() calls this registrar before validating --device.
+  target_compile_definitions(${target_name} PRIVATE
+    INFINITRAIN_EXAMPLE_EXTERNAL_BACKEND_HEADER=\"infini_train_ascend/backend.h\"
+    INFINITRAIN_EXAMPLE_EXTERNAL_BACKEND_REGISTRAR=infini_train::ascend::RegisterBackend
+  )
+  target_link_libraries(${target_name} PRIVATE InfiniTrain::Backend::AscendExecutable)
+  set_target_properties(${target_name} PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+  )
+endfunction()
+
+add_ascend_model_example(gpt2)
+add_ascend_model_example(llama3)
+add_ascend_model_example(qwen3)

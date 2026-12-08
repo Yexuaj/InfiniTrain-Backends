@@ -3,25 +3,35 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
+#include "example/llama3/config.h"
+#include "example/qwen3/config.h"
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/common/hook.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/init.h"
 #include "infini_train/include/nn/modules/activations.h"
+#include "infini_train/include/nn/modules/loss.h"
 #include "infini_train/include/nn/modules/normalization.h"
+#include "infini_train/include/nn/modules/transformer/mlp.h"
 #include "infini_train/include/nn/modules/transformer/transformer.h"
 #include "infini_train/include/nn/modules/transformer/utils.h"
 #include "infini_train/include/nn/parallel/global.h"
+#include "infini_train/include/nn/parallel/utils.h"
+#include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
 
 namespace {
@@ -568,9 +578,295 @@ void Benchmark(Device device) {
     auto b = fill({512}, DataType::kFLOAT32, 0.25f);
     Measure(device, "OuterForward", DataType::kFLOAT32, "2048*512", 0, [&] { return Tensors{a->Outer(b)}; });
 }
+nn::TransformerConfig DenseConfig(bool qwen) {
+    auto config = qwen ? qwen3::Qwen3Config() : llama3::LLaMA3Config();
+    config.block_size = 32;
+    config.vocab_size = 256;
+    config.original_vocab_size = 256;
+    config.n_layer = 1;
+    config.n_head = 4;
+    config.n_kv_head = 1;
+    config.n_embd = 128;
+    config.ffn_hidden_size = 256;
+    if (qwen) {
+        qwen3::SanitizeQwen3Config(config);
+    } else {
+        llama3::SanitizeLLaMA3Config(config);
+    }
+    return config;
+}
+
+using DenseReference = std::map<std::string, std::vector<float>>;
+
+void CheckDenseTraining(Device device, bool qwen, DataType compute_dtype) {
+    const auto config = DenseConfig(qwen);
+    const auto bf16 = compute_dtype == DataType::kBFLOAT16;
+    const Shape token_shape{2, 16}, hidden_shape{2, 16, 128};
+    Tensor tokens(token_shape, DataType::kINT64), labels(token_shape, DataType::kINT64);
+    for (size_t i = 0; i < tokens.NumElements(); ++i) {
+        static_cast<int64_t *>(tokens.DataPtr())[i] = (19 * i + 7) % 256;
+        static_cast<int64_t *>(labels.DataPtr())[i] = (19 * (i + 1) + 7) % 256;
+    }
+
+    DenseReference reference;
+    auto train = [&](Device where, size_t warmups, size_t samples) {
+        const auto cpu = where.IsCPU();
+        const auto low_dtype = cpu ? DataType::kFLOAT32 : compute_dtype;
+        auto model = std::make_shared<nn::TransformerModel>(config);
+        auto parameters = model->NamedParameters();
+        for (size_t p = 0; p < parameters.size(); ++p) {
+            auto &weight = parameters[p].second;
+            auto *data = static_cast<float *>(weight->DataPtr());
+            for (size_t j = 0; j < weight->NumElements(); ++j) {
+                const float offset = weight->Dims().size() == 1 ? 1.0f : 0.0f;
+                data[j] = offset + static_cast<float>(static_cast<int>((17 * j + 13 * p) % 127) - 63) / 4096;
+            }
+            if (cpu && bf16 && weight->Dims().size() == 2) {
+                // Linear operands and the source of the input activations use the existing CPU cast.
+                // The dyadic fixture makes this round trip exact, including for the master parameters.
+                auto rounded = std::make_shared<Tensor>(weight->To(DataType::kBFLOAT16));
+                auto quantized = rounded->To(DataType::kFLOAT32);
+                CHECK_EQ(std::memcmp(weight->DataPtr(), quantized.DataPtr(), weight->SizeInBytes()), 0);
+                weight->CopyFrom(quantized);
+            }
+        }
+        model->To(where);
+        parameters = model->NamedParameters();
+        optimizers::Adam optimizer(parameters, 1e-4f);
+        auto loss_fn = std::make_shared<nn::CrossEntropyLoss>();
+        auto x = std::make_shared<Tensor>(tokens.To(where));
+        auto y = std::make_shared<Tensor>(labels.To(where));
+        CHECK(x->Dtype() == DataType::kINT64 && y->Dtype() == DataType::kINT64);
+
+        auto &body = model->mutable_module("transformer");
+        auto &layer = body->mutable_module("h")->mutable_module("0");
+        auto &attention = layer->mutable_module("attn");
+        auto &mlp = layer->mutable_module("mlp");
+        const auto &embed = body->module("wte").parameter("weight");
+        const auto &head = model->module("lm_head").parameter("weight");
+        CHECK_NE(embed->DataPtr(), head->DataPtr());
+
+        std::map<std::string, TensorPtr> forward;
+        std::vector<std::shared_ptr<HookHandle>> hooks;
+        hooks.push_back(attention->RegisterForwardPreHook([&](auto *, const auto &input) {
+            forward["rope"] = input.at(1);
+            forward["mask"] = input.at(3);
+        }));
+        const auto watch = [&](const std::string &name, const std::shared_ptr<nn::Module> &module) {
+            hooks.push_back(module->RegisterForwardPostHook([&, name](auto *, const auto &input, const auto &output) {
+                if (name == "q_norm" || name == "k_norm") {
+                    CHECK(input.at(0)->Dtype() == low_dtype);
+                }
+                forward[name] = output.at(0);
+            }));
+        };
+        watch("embedding", body->mutable_module("wte"));
+        watch("attention", attention);
+        watch("qkv", attention->mutable_module("c_attn"));
+        watch("mlp", mlp);
+        watch("swiglu", mlp->mutable_module("swiglu"));
+        if (qwen) {
+            watch("q_norm", attention->mutable_module("q_norm"));
+            watch("k_norm", attention->mutable_module("k_norm"));
+        }
+
+        auto *runtime = core::GetDeviceGuardImpl(where.type());
+        auto *stream = runtime->GetStream(where);
+        const auto check = [&](const std::string &name, const TensorPtr &tensor, DataType dtype, const Shape &shape) {
+            CHECK(tensor && tensor->Dtype() == dtype && tensor->GetDevice() == where && tensor->Dims() == shape)
+                << name;
+            if (cpu) {
+                reference.emplace(name, Values(*tensor));
+            } else {
+                ::Check(name, tensor, where, dtype, shape, reference.at(name), false, false, bf16);
+            }
+        };
+
+        std::map<std::string, std::vector<float>> initial;
+        for (const auto &[name, weight] : parameters) { initial.emplace(name, Values(*weight)); }
+
+        std::vector<double> timings;
+        runtime->SynchronizeStream(stream);
+        for (size_t step = 0; step <= warmups + samples; ++step) {
+            const bool measure_trace = !cpu && step <= 1;
+            if (measure_trace) {
+                std::cout << "BEGIN DenseStep " << (step == 0 ? "cold" : "hot") << std::endl;
+            }
+            const auto begin = std::chrono::steady_clock::now();
+            optimizer.ZeroGrad();
+            TensorPtr logits;
+            TensorPtr loss;
+            {
+                AutocastGuard autocast(where.type(), low_dtype);
+                logits = (*model)({x})[0];
+                loss = (*loss_fn)({logits, y})[0];
+                loss->Backward();
+            }
+            nn::parallel::FinalizeModelGrads({model});
+            optimizer.Step();
+            runtime->SynchronizeStream(stream);
+            const auto us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - begin).count();
+            if (measure_trace) {
+                std::cout << "END" << std::endl;
+            }
+
+            const auto loss_value = Values(*loss).at(0);
+            CHECK(std::isfinite(loss_value));
+            if (!cpu) {
+                const auto [active, reserved] = runtime->GetMemPoolPeakMB(where);
+                std::cout << "TRAIN step=" << step + 1 << " loss=" << loss_value << " complete_us=" << us
+                          << " active_mib=" << active << " reserved_mib=" << reserved << std::endl;
+            } else {
+                std::cout << "CPU_REFERENCE loss=" << loss_value << std::endl;
+            }
+            if (step > warmups) {
+                timings.push_back(us);
+            }
+            if (step != 0) {
+                continue;
+            }
+
+            check("rope", forward.at("rope"), DataType::kFLOAT32, {16, 16, 2});
+            const auto &mask = forward.at("mask");
+            CHECK(mask->Dims() == Shape({1, 1, 16, 16}) && mask->GetDevice() == where
+                  && mask->Dtype() == DataType::kFLOAT32);
+            const auto mask_values = Values(*mask);
+            for (size_t i = 0; i < mask_values.size(); ++i) { CHECK_EQ(mask_values[i], i % 16 > i / 16 ? 1.0f : 0.0f); }
+            check("embedding", forward.at("embedding"), DataType::kFLOAT32, hidden_shape);
+            check("attention", forward.at("attention"), low_dtype, hidden_shape);
+            check("qkv", forward.at("qkv"), low_dtype, {2, 16, 192});
+            check("mlp", forward.at("mlp"), low_dtype, hidden_shape);
+            check("swiglu", forward.at("swiglu"), low_dtype, {2, 16, 256});
+            if (qwen) {
+                check("q_norm", forward.at("q_norm"), DataType::kFLOAT32, {128, 32});
+                check("k_norm", forward.at("k_norm"), DataType::kFLOAT32, {32, 32});
+            }
+            check("logits", logits, low_dtype, {2, 16, 256});
+            check("loss", loss, DataType::kFLOAT32, {});
+
+            bool found_qkv = false;
+            for (const auto &[name, weight] : parameters) {
+                CHECK(weight->grad()) << name;
+                check("grad:" + name, weight->grad(), DataType::kFLOAT32, weight->Dims());
+                check("updated:" + name, weight, DataType::kFLOAT32, weight->Dims());
+                const auto after = Values(*weight);
+                const auto &before = initial.at(name);
+                double delta_sq = 0, dot = 0, ref_sq = 0;
+                float max_delta = 0;
+                for (size_t j = 0; j < after.size(); ++j) {
+                    const auto delta = after[j] - before[j];
+                    delta_sq += delta * delta;
+                    max_delta = std::max(max_delta, std::abs(delta));
+                    if (!cpu) {
+                        const auto ref_delta = reference.at("updated:" + name)[j] - before[j];
+                        dot += delta * ref_delta;
+                        ref_sq += ref_delta * ref_delta;
+                    }
+                }
+                CHECK_GT(max_delta, 0.0f) << name;
+                if (!cpu) {
+                    const auto cosine = dot / std::sqrt(delta_sq * ref_sq);
+                    CHECK_GT(cosine, 0.9) << name;
+                    std::cout << "UPDATE " << name << " max_delta=" << max_delta << " l2=" << std::sqrt(delta_sq)
+                              << " reference_cosine=" << cosine << std::endl;
+                }
+                if (name.ends_with(".wte.weight")) {
+                    const auto grad = Values(*weight->grad());
+                    const auto *ids = static_cast<const int64_t *>(tokens.DataPtr());
+                    for (int64_t id = 0; id < config.vocab_size; ++id) {
+                        if (std::find(ids, ids + tokens.NumElements(), id) == ids + tokens.NumElements()) {
+                            const auto row = grad.begin() + id * config.n_embd;
+                            CHECK(std::all_of(row, row + config.n_embd, [](float value) { return value == 0.0f; }));
+                        }
+                    }
+                }
+                if (name.ends_with(".attn.c_attn.weight")) {
+                    found_qkv = true;
+                    constexpr std::array names{"Q", "K", "V"};
+                    constexpr std::array<int64_t, 4> ranges{0, 128, 160, 192};
+                    for (size_t part = 0; part < names.size(); ++part) {
+                        const Shape shape{ranges[part + 1] - ranges[part], 128};
+                        const auto bytes = ranges[part] * 128 * sizeof(float);
+                        check(std::string("grad:qkv.") + names[part],
+                              std::make_shared<Tensor>(*weight->grad(), bytes, shape), DataType::kFLOAT32, shape);
+                        if (!cpu) {
+                            const auto grad = Values(*std::make_shared<Tensor>(*weight->grad(), bytes, shape));
+                            std::cout << "QKV " << names[part] << " grad_l2="
+                                      << std::sqrt(std::inner_product(grad.begin(), grad.end(), grad.begin(), 0.0))
+                                      << std::endl;
+                        }
+                    }
+                }
+            }
+            CHECK(found_qkv);
+            for (const auto &hook : hooks) { hook->Remove(); }
+            forward.clear();
+        }
+
+        const auto state = optimizer.StateDict();
+        CHECK_EQ(state.size(), parameters.size() * 2 + 1);
+        CHECK_EQ(*static_cast<const int64_t *>(state.at("adam.t")->DataPtr()), 1 + warmups + samples);
+        for (const auto &[name, weight] : parameters) {
+            for (const auto *prefix : {"adam.m.", "adam.v."}) {
+                const auto &moment = state.at(prefix + name);
+                CHECK(moment->Dtype() == DataType::kFLOAT32 && moment->Dims() == weight->Dims()
+                      && moment->GetDevice() == where);
+            }
+        }
+        if (!cpu) {
+            std::ranges::sort(timings);
+            std::cout << "TRAIN_BENCH median_us=" << (timings[9] + timings[10]) / 2 << " p95_us=" << timings[18]
+                      << " warmups=" << warmups << " samples=" << samples << std::endl;
+            std::cout << "PASS FP32 master weights and Adam moments" << std::endl;
+        }
+    };
+
+    std::cout << "DENSE model=" << (qwen ? "qwen3" : "llama3") << " dtype=" << kDataTypeToDesc.at(compute_dtype)
+              << " B=2 T=16 C=128 H=4 Hkv=1 F=256 theta=" << config.rope_theta << " eps=" << config.norm_eps
+              << " interleaved=" << config.rotary_interleaved << " qk_norm=" << config.qk_layernorm << std::endl;
+    train(Device(), 0, 0);
+    train(device, 5, 20);
+}
+
+void BenchmarkDenseMlp(Device device) {
+    const auto config = llama3::LLaMA3Config();
+    auto mlp = std::make_shared<nn::MLP>(config, /*is_expert=*/false);
+    mlp->To(device);
+    auto input = std::make_shared<Tensor>(Shape{4, 128, config.n_embd}, DataType::kFLOAT32, device);
+    input->Fill(0.125f);
+    const auto elements = int64_t{4} * 128 * config.ffn_hidden_size.value();
+    autograd::NoGradGuard no_grad;
+    for (auto dtype : kFloatDtypes) {
+        AutocastGuard autocast(device.type(), dtype);
+        const auto bytes = kDataTypeToSize.at(dtype);
+        const auto activation_bytes = 3 * elements * bytes;
+        size_t cast_bytes = 0;
+        if (dtype == DataType::kBFLOAT16) {
+            for (const auto &weight : mlp->Parameters()) { cast_bytes += weight->NumElements() * bytes; }
+            cast_bytes += input->NumElements() * bytes;
+        }
+        std::cout << "MLP packed_bytes=" << 2 * elements * bytes << " swiglu_bytes=" << elements * bytes
+                  << " cast_bytes=" << cast_bytes << std::endl;
+        Measure(device, "LLaMA3MLPForward", dtype, "4x128x2048,ffn=8192", activation_bytes + cast_bytes,
+                [&] { return (*mlp)({input}); });
+    }
+}
+
 } // namespace
 
 void RunTransformerSmoke(infini_train::Device device, std::string_view mode) {
+    if (mode == "--transformer-llama3-fp32" || mode == "--transformer-llama3-bf16" || mode == "--transformer-qwen3-fp32"
+        || mode == "--transformer-qwen3-bf16") {
+        nn::parallel::global::InitAllEnv(1, 1, false, 1, 1, 1, 1);
+        CheckDenseTraining(device, mode.starts_with("--transformer-qwen3"),
+                           mode.ends_with("-bf16") ? DataType::kBFLOAT16 : DataType::kFLOAT32);
+        return;
+    }
+    if (mode == "--transformer-dense-scale") {
+        nn::parallel::global::InitAllEnv(1, 1, false, 1, 1, 1, 1);
+        BenchmarkDenseMlp(device);
+        return;
+    }
     if (mode == "--transformer-rsqrt" || mode == "--transformer-chunk") {
         nn::parallel::global::InitAllEnv(1, 1, false, 1, 1, 1, 1);
     }
