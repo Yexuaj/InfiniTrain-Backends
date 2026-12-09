@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -14,6 +15,7 @@
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -355,7 +357,7 @@ template <typename Submit> auto BenchmarkCoverage(Device device, const char *op,
     auto *runtime = infini_train::core::GetDeviceGuardImpl(device.type());
     auto *stream = runtime->GetStream(device);
     runtime->SynchronizeStream(stream);
-    const auto *precision = dtype == kFp32 ? "FP32" : "BF16";
+    const auto *precision = dtype == kFp32 ? "FP32" : dtype == kBf16 ? "BF16" : "INT64";
     std::cout << "WARMUP " << precision << " " << op << std::endl;
     for (int i = 0; i < warmups; ++i) {
         const auto result = submit();
@@ -1205,6 +1207,229 @@ void MeasureGatherBackward(Device device) {
             }
         }
     }
+}
+
+using TensorComparison = ElementwiseTensor (Tensor::*)(const ElementwiseTensor &);
+constexpr auto kInt64 = DataType::kINT64;
+constexpr std::array<std::pair<const char *, TensorComparison>, 5> kTensorComparisons{{
+    {"LtForward", &Tensor::Lt},
+    {"LeForward", &Tensor::Le},
+    {"GtForward", &Tensor::Gt},
+    {"GeForward", &Tensor::Ge},
+    {"AndForward", &Tensor::And},
+}};
+
+template <typename Right>
+ElementwiseTensor DispatchComparison(const char *op, const ElementwiseTensor &lhs, const Right &rhs) {
+    return infini_train::Dispatcher::Instance().Call<ElementwiseTensor>({lhs->GetDevice().type(), op}, lhs, rhs);
+}
+
+template <typename T> bool ReferenceComparison(std::string_view op, T lhs, T rhs) {
+    if (op == "LtForward") {
+        return lhs < rhs;
+    }
+    if (op == "LeForward" || op == "LeScalarForward") {
+        return lhs <= rhs;
+    }
+    if (op == "GtForward" || op == "GtScalarForward") {
+        return lhs > rhs;
+    }
+    if (op == "GeForward") {
+        return lhs >= rhs;
+    }
+    CHECK(op == "AndForward") << op;
+    return lhs != 0 && rhs != 0;
+}
+
+void CheckComparisonResult(const char *label, const ElementwiseTensor &output, const ElementwiseTensor &lhs,
+                           DataType dtype, std::span<const float> expected) {
+    const auto device = lhs->GetDevice();
+    if (dtype != kInt64) {
+        CheckElementwiseValues(label, output, device, dtype, lhs->Dims(), expected, true, true);
+        return;
+    }
+
+    CHECK(output->GetDevice() == device && output->Dims() == lhs->Dims() && output->Dtype() == kInt64) << label;
+    CHECK_EQ(output->NumElements(), expected.size()) << label;
+    if (!expected.empty()) {
+        const auto host = output->To(Device());
+        const auto *data = static_cast<const int64_t *>(host.DataPtr());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            CHECK_EQ(data[i], static_cast<int64_t>(expected[i])) << label << " element " << i;
+        }
+    }
+    std::cout << "PASS: " << label << " INT64 max_abs=0" << std::endl;
+}
+
+template <typename T>
+std::vector<float> ReferenceComparisonTensor(const char *op, const std::vector<T> &lhs, const std::vector<T> &rhs,
+                                             size_t last_extent) {
+    // The fixtures use matching shapes, scalar tensors, or a vector of values along axis 1.
+    std::vector<float> expected(lhs.size());
+    for (size_t i = 0; i < lhs.size(); ++i) {
+        const size_t other = rhs.size() == lhs.size() ? i : (i / last_extent) % rhs.size();
+        expected[i] = ReferenceComparison(op, lhs[i], rhs[other]);
+    }
+    return expected;
+}
+
+template <typename T>
+void CheckTensorComparisons(const ElementwiseTensor &lhs, const ElementwiseTensor &rhs, DataType dtype,
+                            const std::vector<T> &x, const std::vector<T> &y) {
+    for (const auto &[op, forward] : kTensorComparisons) {
+        const auto output = ((*lhs).*forward)(rhs);
+        const auto expected = ReferenceComparisonTensor(op, x, y, lhs->Dims().empty() ? 1 : lhs->Dims().back());
+        CheckComparisonResult(op, output, lhs, dtype, expected);
+    }
+}
+
+template <typename T>
+void CheckScalarComparisons(const ElementwiseTensor &lhs, const std::vector<T> &values, float scalar, T converted) {
+    for (const auto *op : {"LeScalarForward", "GtScalarForward"}) {
+        std::vector<float> expected(values.size());
+        for (size_t i = 0; i < values.size(); ++i) { expected[i] = ReferenceComparison(op, values[i], converted); }
+        const auto output = std::string_view(op) == "LeScalarForward" ? lhs->Le(scalar) : lhs->Gt(scalar);
+        CheckComparisonResult(op, output, lhs, lhs->Dtype(), expected);
+    }
+}
+
+void CheckComparisons(Device device) {
+    const float inf = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    constexpr int64_t high = int64_t{1} << 53;
+    const std::vector<float> x{nan,  nan,        -0.0f,  0.0f,   -inf,      inf,   -1.0f, 0.5f,
+                               1.0f, 1.0078125f, 1.003f, -1.9f,  1.015625f, 1.02f, 2.0f,  -2.0f,
+                               3.0f, -0.25f,     256.0f, 258.0f, -0.0f,     nan,   inf,   0.0f};
+    const std::vector<float> y{1.0f,       0.0f,  -2.0f,      0.0f,   -inf,      -inf,  nan,  -0.5f,
+                               1.0078125f, 1.0f,  1.0078125f, -1.9f,  1.015625f, 1.01f, 3.0f, 2.0f,
+                               -3.0f,      0.25f, 258.0f,     256.0f, -0.0f,     nan,   inf,  -0.0f};
+    const std::vector<float> bcast{0.0f, nan, 1.0078125f}, scalar_tensor{-1.0f};
+    const std::vector<int64_t> xi{high + 1, high, INT64_MIN, INT64_MAX, 0, -1, 1, 4, -high - 1, high + 3, 257, 259,
+                                  -9,       -3,   -2,        2,         3, 8,  0, 1, 255,       261,      -1,  -3};
+    const std::vector<int64_t> yi{high, high + 1, INT64_MAX, INT64_MIN, 0,  1, -1, 4, -high, high + 5, 256, 260,
+                                  0,    -4,       -2,        2,         -3, 4, 5,  0, 256,   260,      10,  -3};
+    const std::vector<int64_t> bcast_i{high, 0, INT64_MIN}, scalar_i{high + 1};
+    const std::vector<int64_t> shape{2, 3, 4}, rhs_shape{1, 3, 1}, empty_shape{0, 3, 4};
+
+    const auto quantize = [](std::vector<float> values, DataType dtype) {
+        for (float &value : values) { value = RoundElementwise(value, dtype); }
+        return values;
+    };
+    for (auto dtype : {kFp32, kBf16}) {
+        const auto lhs = MakeElementwiseTensor(device, dtype, shape, x);
+        const auto stored = quantize(x, dtype);
+        CheckTensorComparisons(lhs, MakeElementwiseTensor(device, dtype, shape, y), dtype, stored, quantize(y, dtype));
+        CheckTensorComparisons(lhs, MakeElementwiseTensor(device, dtype, rhs_shape, bcast), dtype, stored,
+                               quantize(bcast, dtype));
+        CheckTensorComparisons(lhs, MakeElementwiseTensor(device, dtype, {}, scalar_tensor), dtype, stored,
+                               scalar_tensor);
+        const auto empty = MakeElementwiseTensor(device, dtype, empty_shape, {});
+        CheckTensorComparisons(empty, MakeElementwiseTensor(device, dtype, rhs_shape, bcast), dtype, {}, bcast);
+        for (float value : {1.003f, -1.9f, -0.0f, inf, -inf, nan}) {
+            CheckScalarComparisons(lhs, stored, value, RoundElementwise(value, dtype));
+        }
+        CheckScalarComparisons(empty, {}, 1.003f, RoundElementwise(1.003f, dtype));
+    }
+    const auto ints = MakeGatherIndex(device, kInt64, shape, xi);
+    CheckTensorComparisons(ints, MakeGatherIndex(device, kInt64, shape, yi), kInt64, xi, yi);
+    CheckTensorComparisons(ints, MakeGatherIndex(device, kInt64, rhs_shape, bcast_i), kInt64, xi, bcast_i);
+    CheckTensorComparisons(ints, MakeGatherIndex(device, kInt64, {}, scalar_i), kInt64, xi, scalar_i);
+    const auto empty_ints = MakeGatherIndex(device, kInt64, empty_shape, {});
+    CheckTensorComparisons(empty_ints, MakeGatherIndex(device, kInt64, rhs_shape, bcast_i), kInt64, {}, bcast_i);
+    for (float value : {2.9f, -1.9f, -0.0f, static_cast<float>(high), -0x1p63f}) {
+        CheckScalarComparisons(ints, xi, value, static_cast<int64_t>(value));
+    }
+    CheckScalarComparisons(empty_ints, {}, -1.9f, int64_t{-1});
+
+    const auto fp = MakeElementwiseTensor(device, kFp32, shape, x);
+    const auto bf = MakeElementwiseTensor(device, kBf16, shape, y);
+    const std::vector<float> xi_float(xi.begin(), xi.end());
+    CheckTensorComparisons(fp, bf, kFp32, x, quantize(y, kBf16));
+    CheckTensorComparisons(bf, fp, kFp32, quantize(y, kBf16), x);
+    CheckTensorComparisons(fp, ints, kFp32, x, xi_float);
+    CheckTensorComparisons(ints, fp, kFp32, xi_float, x);
+    CheckTensorComparisons(bf, ints, kBf16, quantize(y, kBf16), quantize(xi_float, kBf16));
+    CheckTensorComparisons(ints, bf, kBf16, quantize(xi_float, kBf16), quantize(y, kBf16));
+
+    const auto seed = MakeElementwiseTensor(device, kFp32, {2}, std::array{nan, nan});
+    const auto truth = MakeElementwiseTensor(device, kFp32, {2}, std::array{1.0f, 0.0f});
+    CheckComparisonResult("AndForward NaN & [1,0]", seed->And(truth), seed, kFp32, std::array{1.0f, 0.0f});
+}
+
+template <typename T>
+void MeasureComparisonTyped(Device device, const char *op, DataType lhs_dtype, DataType rhs_dtype,
+                            std::string_view layout) {
+    const auto scalar_op = std::string_view(op).find("Scalar") != std::string_view::npos;
+    CHECK(scalar_op ? layout == "scalar" : (layout == "same" || layout == "broadcast")) << layout;
+    const std::vector<int64_t> shape{16, 128, 512},
+        rhs_shape = layout == "broadcast" ? std::vector<int64_t>{1, 128, 1} : shape;
+    constexpr size_t size = 16 * 128 * 512;
+    constexpr int64_t high = int64_t{1} << 53;
+    std::vector<T> x(size), y(scalar_op ? 0 : layout == "broadcast" ? 128 : size);
+    const auto make_values = [](std::vector<T> &values, int multiplier, DataType dtype) {
+        for (size_t i = 0; i < values.size(); ++i) {
+            const auto value = static_cast<int>(i * multiplier % 41) - 20;
+            if constexpr (std::is_same_v<T, int64_t>) {
+                values[i] = value == 0 ? 0 : high + value;
+            } else {
+                values[i] = RoundElementwise(value / 16.0f, dtype);
+            }
+        }
+    };
+    const auto make_tensor = [&](DataType dtype, const std::vector<int64_t> &dims, const std::vector<T> &values) {
+        if constexpr (std::is_same_v<T, int64_t>) {
+            return MakeGatherIndex(device, dtype, dims, values);
+        } else {
+            return MakeElementwiseTensor(device, dtype, dims, values);
+        }
+    };
+    make_values(x, 17, lhs_dtype);
+    make_values(y, 7, rhs_dtype);
+    const auto lhs = make_tensor(lhs_dtype, shape, x);
+    const auto dtype = infini_train::PromoteDataTypes(lhs_dtype, rhs_dtype);
+    ElementwiseTensor output;
+    std::vector<float> expected;
+    if (scalar_op) {
+        constexpr float scalar = std::is_same_v<T, int64_t> ? float(high) : 0.503f;
+        const T converted
+            = std::is_same_v<T, int64_t> ? static_cast<T>(scalar) : static_cast<T>(RoundElementwise(scalar, dtype));
+        output = BenchmarkCoverage(device, op, dtype, [&] { return DispatchComparison(op, lhs, scalar); });
+        expected.resize(x.size());
+        for (size_t i = 0; i < x.size(); ++i) { expected[i] = ReferenceComparison(op, x[i], converted); }
+    } else {
+        const auto rhs = make_tensor(rhs_dtype, rhs_shape, y);
+        output = BenchmarkCoverage(device, op, dtype, [&] { return DispatchComparison(op, lhs, rhs); });
+        expected = ReferenceComparisonTensor(op, x, y, shape.back());
+    }
+    CheckComparisonResult(op, output, lhs, dtype, expected);
+    std::cout << "OUTPUT bytes=" << output->SizeInBytes() << std::endl;
+}
+
+void RejectComparison(Device device, std::string_view mode) {
+    const auto make = [](Device where, DataType dtype, const std::vector<int64_t> &shape) {
+        return std::make_shared<Tensor>(shape, dtype, where);
+    };
+    const auto lhs = make(device, kFp32, {2, 3, 4});
+    if (mode == "device") {
+        lhs->Lt(make(Device(), kFp32, {2, 3, 4}));
+    } else if (mode == "shape") {
+        lhs->Le(make(device, kFp32, {2, 2, 4}));
+    } else if (mode == "rank") {
+        lhs->Ge(make(device, kFp32, {1, 2, 3, 4}));
+    } else if (mode == "dtype") {
+        lhs->And(make(device, DataType::kINT32, {2, 3, 4}));
+    } else if (mode == "scalar-overflow") {
+        make(device, kInt64, {3})->Le(0x1p63f);
+    } else if (mode == "scalar-underflow") {
+        make(device, kInt64, {0})->Gt(-std::numeric_limits<float>::infinity());
+    } else if (mode == "scalar-nan") {
+        make(device, kInt64, {3})->Gt(std::numeric_limits<float>::quiet_NaN());
+    } else if (mode == "scalar-dtype") {
+        make(device, DataType::kFLOAT16, {3})->Le(1.5f);
+    } else {
+        LOG(FATAL) << "Unknown comparison rejection mode " << mode;
+    }
+    LOG(FATAL) << "Invalid comparison input was accepted " << mode;
 }
 
 void RejectInvalidGather(Device device, std::string_view mode) {
@@ -2352,6 +2577,40 @@ int main(int argc, char **argv) {
     CHECK(type == Device::DeviceType::kPrivateUse1);
     std::cout << "PASS: ascend registered as PrivateUse1" << std::endl;
 
+    if (argc >= 3 && std::string_view(argv[1]) == "--comparison-coverage") {
+        const std::string_view mode(argv[2]);
+        if (mode == "registry" && argc == 4) {
+            std::ifstream keys(argv[3]);
+            CHECK(keys) << argv[3];
+            for (std::string key; keys >> key;) {
+                std::cout << "REGISTERED " << key << " " << infini_train::Dispatcher::Instance().HasKernel({*type, key})
+                          << '\n';
+            }
+            return 0;
+        }
+        auto *runtime = infini_train::core::GetDeviceGuardImpl(*type);
+        CHECK_EQ(runtime->DeviceCount(), 1) << "Set ASCEND_RT_VISIBLE_DEVICES to one idle physical NPU";
+        const Device device(*type, 0);
+        infini_train::core::DeviceGuard guard(device);
+        if (mode == "check" && argc == 3) {
+            CheckComparisons(device);
+        } else if (mode == "reject" && argc == 4) {
+            RejectComparison(device, argv[3]);
+        } else {
+            CHECK(mode == "bench" && argc == 6)
+                << "Usage: ascend_smoke --comparison-coverage bench operator dtype {same|broadcast|scalar}";
+            const std::string_view dtype(argv[4]);
+            if (dtype == "int64") {
+                MeasureComparisonTyped<int64_t>(device, argv[3], kInt64, kInt64, argv[5]);
+            } else {
+                CHECK(dtype == "fp32" || dtype == "bf16" || dtype == "mixed") << dtype;
+                const auto lhs_dtype = dtype == "bf16" ? kBf16 : kFp32;
+                const auto rhs_dtype = dtype == "fp32" ? kFp32 : kBf16;
+                MeasureComparisonTyped<float>(device, argv[3], lhs_dtype, rhs_dtype, argv[5]);
+            }
+        }
+        return 0;
+    }
     if (argc >= 3 && std::string_view(argv[1]) == "--operator-coverage") {
         auto *runtime = infini_train::core::GetDeviceGuardImpl(*type);
         CHECK_EQ(runtime->DeviceCount(), 1) << "Set ASCEND_RT_VISIBLE_DEVICES to one idle physical NPU";
@@ -2466,7 +2725,8 @@ int main(int argc, char **argv) {
         return 0;
     }
     CHECK_EQ(argc, 1)
-        << "Usage: ascend_smoke [--operator-coverage <mode>|--transformer-<mode>|--ccl|--ccl-multiprocess|--p2p|--tp|"
+        << "Usage: ascend_smoke [--comparison-coverage <mode>|--operator-coverage "
+           "<mode>|--transformer-<mode>|--ccl|--ccl-multiprocess|--p2p|--tp|"
            "--elementwise-backward[-bench|-bad-broadcast|-bad-dtype|-mixed-leaf]|"
            "--extrema[-bench|-bad-axis|-rank-zero|-empty-axis|-bad-dtype|-bad-gradient]|"
            "--gather-backward[-bench]|--gather-{bad-axis,bad-shape,bad-non-gather,bad-index,bad-dtype,empty-axis}]";

@@ -60,13 +60,13 @@ inline AclScalar DescribeFloatingScalar(float scalar, DataType dtype) {
     return desc;
 }
 
-inline AclScalar DescribeNumberScalar(float scalar, DataType dtype) {
+inline AclScalar DescribeNumberScalar(float scalar, DataType dtype, const char *op = "Ascend") {
     if (dtype != DataType::kINT64) {
         return DescribeFloatingScalar(scalar, dtype);
     }
     // Keep vocabulary offsets and token indices in the integer domain.
-    CHECK_GE(static_cast<double>(scalar), -0x1p63);
-    CHECK_LT(static_cast<double>(scalar), 0x1p63);
+    CHECK_GE(static_cast<double>(scalar), -0x1p63) << op << " scalar must fit INT64";
+    CHECK_LT(static_cast<double>(scalar), 0x1p63) << op << " scalar must fit INT64";
     auto value = static_cast<int64_t>(scalar);
     AclScalar desc(aclCreateScalar(&value, ACL_INT64), aclDestroyScalar);
     CHECK(desc != nullptr) << aclGetRecentErrMsg();
