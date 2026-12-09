@@ -604,7 +604,7 @@ nn::TransformerConfig DenseConfig(bool qwen) {
 
 using DenseReference = std::map<std::string, std::vector<float>>;
 
-void CheckDenseTraining(Device device, bool qwen, DataType compute_dtype) {
+void CheckDenseTraining(Device device, bool qwen, DataType compute_dtype, bool single_step) {
     const auto config = DenseConfig(qwen);
     const auto bf16 = compute_dtype == DataType::kBFLOAT16;
     const Shape token_shape{2, 16}, hidden_shape{2, 16, 128};
@@ -819,10 +819,12 @@ void CheckDenseTraining(Device device, bool qwen, DataType compute_dtype) {
                       && moment->GetDevice() == where);
             }
         }
-        if (!cpu) {
+        if (samples != 0) {
             std::ranges::sort(timings);
             std::cout << "TRAIN_BENCH median_us=" << (timings[9] + timings[10]) / 2 << " p95_us=" << timings[18]
                       << " warmups=" << warmups << " samples=" << samples << std::endl;
+        }
+        if (!cpu) {
             std::cout << "PASS FP32 master weights and Adam moments" << std::endl;
         }
     };
@@ -831,7 +833,7 @@ void CheckDenseTraining(Device device, bool qwen, DataType compute_dtype) {
               << " B=2 T=16 C=128 H=4 Hkv=1 F=256 theta=" << config.rope_theta << " eps=" << config.norm_eps
               << " interleaved=" << config.rotary_interleaved << " qk_norm=" << config.qk_layernorm << std::endl;
     train(Device(), 0, 0);
-    train(device, 5, 20);
+    train(device, single_step ? 0 : 5, single_step ? 0 : 20);
 }
 
 void BenchmarkDenseMlp(Device device) {
@@ -1080,7 +1082,7 @@ void CheckMoEPermutation(Device device) {
     std::cout << "PASS per-token route map and expert counts 4,2,2,0,0,0,0,0" << std::endl;
 }
 
-void CheckMixtralTraining(Device device, DataType dtype) {
+void CheckMixtralTraining(Device device, DataType dtype, bool single_step) {
     const auto config = SmallMixtralConfig();
     const bool bf16 = dtype == DataType::kBFLOAT16;
     std::array<int64_t, 32> tokens, targets;
@@ -1295,7 +1297,7 @@ void CheckMixtralTraining(Device device, DataType dtype) {
                 CHECK(!weight->grad() && Values(*weight) == initial.at(name));
             }
         }
-        if (!cpu) {
+        if (samples != 0) {
             std::ranges::sort(timings);
             std::cout << "TRAIN_BENCH median_us=" << (timings[9] + timings[10]) / 2 << " p95_us=" << timings[18]
                       << " warmups=" << warmups << " samples=" << samples << std::endl;
@@ -1303,7 +1305,7 @@ void CheckMixtralTraining(Device device, DataType dtype) {
     };
     std::cout << "MIXTRAL dtype=" << kDataTypeToDesc.at(dtype) << " B=2 T=16 C=128 experts=8 topk=2" << std::endl;
     run(Device(), 0, 0);
-    run(device, 5, 20);
+    run(device, single_step ? 0 : 5, single_step ? 0 : 20);
 }
 
 void BenchmarkMoERouting(Device device) {
@@ -1410,6 +1412,13 @@ void BenchmarkSigmoid(Device device) {
 } // namespace
 
 void RunTransformerSmoke(infini_train::Device device, std::string_view mode) {
+    const bool single_step = mode.ends_with("-one");
+    if (single_step) {
+        mode.remove_suffix(4);
+        CHECK(mode.starts_with("--transformer-llama3-") || mode.starts_with("--transformer-qwen3-")
+              || mode.starts_with("--transformer-mixtral-"))
+            << mode;
+    }
     if (mode == "--transformer-sigmoid") {
         CheckSigmoid(device);
         return;
@@ -1430,7 +1439,8 @@ void RunTransformerSmoke(infini_train::Device device, std::string_view mode) {
         } else if (mode == "--transformer-moe-bench") {
             BenchmarkMoERouting(device);
         } else {
-            CheckMixtralTraining(device, mode.ends_with("-bf16") ? DataType::kBFLOAT16 : DataType::kFLOAT32);
+            CheckMixtralTraining(device, mode.ends_with("-bf16") ? DataType::kBFLOAT16 : DataType::kFLOAT32,
+                                 single_step);
         }
         return;
     }
@@ -1450,7 +1460,7 @@ void RunTransformerSmoke(infini_train::Device device, std::string_view mode) {
         || mode == "--transformer-qwen3-bf16") {
         nn::parallel::global::InitAllEnv(1, 1, false, 1, 1, 1, 1);
         CheckDenseTraining(device, mode.starts_with("--transformer-qwen3"),
-                           mode.ends_with("-bf16") ? DataType::kBFLOAT16 : DataType::kFLOAT32);
+                           mode.ends_with("-bf16") ? DataType::kBFLOAT16 : DataType::kFLOAT32, single_step);
         return;
     }
     if (mode == "--transformer-dense-scale") {
