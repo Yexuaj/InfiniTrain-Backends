@@ -3,6 +3,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <tuple>
 #include <vector>
 
 #include "aclnnop/aclnn_amax.h"
@@ -15,12 +16,15 @@
 #include "aclnnop/aclnn_mean.h"
 #include "aclnnop/aclnn_repeat_interleave.h"
 #include "aclnnop/aclnn_s_where.h"
+#include "aclnnop/aclnn_tril.h"
 #include "aclnnop/aclnn_triu.h"
 
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/scalar.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/string_utils.h"
 
+#include "kernels/matmul.h"
 #include "kernels/reduction.h"
 
 namespace infini_train::kernels::ascend {
@@ -301,11 +305,44 @@ std::shared_ptr<Tensor> OuterForward(const std::shared_ptr<Tensor> &a, const std
     return output;
 }
 
-std::shared_ptr<Tensor> TriuForward(const std::shared_ptr<Tensor> &input, int64_t diagonal) {
-    CHECK_GE(input->Dims().size(), 2) << "TriuForward expects at least two dimensions";
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
+OuterBackward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b, const std::shared_ptr<Tensor> &dy) {
+    for (const auto &input : {a, b}) {
+        CHECK_EQ(input->Dims().size(), 1)
+            << "OuterBackward expects vectors, got " << utils::DimsToString(input->Dims());
+        CHECK(input->Dtype() == DataType::kFLOAT32 || input->Dtype() == DataType::kBFLOAT16)
+            << "OuterBackward got " << kDataTypeToDesc.at(input->Dtype()) << ", supports FP32 and BF16";
+    }
+    const auto device = a->GetDevice();
+    CHECK(b->GetDevice() == device && dy->GetDevice() == device)
+        << "OuterBackward requires tensors on the same device, got a=" << device << ", b=" << b->GetDevice()
+        << ", dy=" << dy->GetDevice();
+    const auto m = a->Dims()[0];
+    const auto n = b->Dims()[0];
+    const std::vector<int64_t> expected_shape{m, n};
+    CHECK(dy->Dims() == expected_shape) << "OuterBackward expected dy shape " << utils::DimsToString(expected_shape)
+                                        << ", got " << utils::DimsToString(dy->Dims());
+    const auto dtype = PromoteDataTypes(a->Dtype(), b->Dtype());
+    CHECK(dy->Dtype() == dtype) << "OuterBackward requires dy dtype " << kDataTypeToDesc.at(dtype) << ", got "
+                                << kDataTypeToDesc.at(dy->Dtype());
+
+    core::DeviceGuard guard(device);
+    Tensor a_row(*CastIfNeeded(a, dtype), 0, {1, m});
+    Tensor b_col(*CastIfNeeded(b, dtype), 0, {n, 1});
+    constexpr auto no_transpose = GemmTranspose::kNoTranspose;
+    // The two contractions share dy directly. MultiplyMatrices also handles empty sums.
+    auto da = MultiplyMatrices(*dy, b_col, no_transpose, no_transpose, DataType::kFLOAT32);
+    auto db = MultiplyMatrices(a_row, *dy, no_transpose, no_transpose, DataType::kFLOAT32);
+    return {std::make_shared<Tensor>(*da, 0, a->Dims()), std::make_shared<Tensor>(*db, 0, b->Dims())};
+}
+
+template <auto Prepare, auto Launch>
+std::shared_ptr<Tensor> ApplyTriangle(const char *op, const std::shared_ptr<Tensor> &input, int64_t diagonal) {
+    CHECK_GE(input->Dims().size(), 2) << op << " expects at least two dimensions, got "
+                                      << utils::DimsToString(input->Dims());
     const auto dtype = input->Dtype();
     CHECK(dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16)
-        << "TriuForward got " << kDataTypeToDesc.at(dtype) << ", supports FP32 and BF16";
+        << op << " got " << kDataTypeToDesc.at(dtype) << ", supports FP32 and BF16";
     const auto device = input->GetDevice();
     core::DeviceGuard guard(device);
     auto output = std::make_shared<Tensor>(input->Dims(), dtype, device);
@@ -318,10 +355,26 @@ std::shared_ptr<Tensor> TriuForward(const std::shared_ptr<Tensor> &input, int64_
     RunOperator(
         device,
         [&](uint64_t *size, aclOpExecutor **executor) {
-            return aclnnTriuGetWorkspaceSize(src.get(), diagonal, dst.get(), size, executor);
+            return Prepare(src.get(), diagonal, dst.get(), size, executor);
         },
-        aclnnTriu);
+        Launch);
     return output;
+}
+
+std::shared_ptr<Tensor> TrilForward(const std::shared_ptr<Tensor> &input, int64_t diagonal) {
+    return ApplyTriangle<aclnnTrilGetWorkspaceSize, aclnnTril>("TrilForward", input, diagonal);
+}
+
+std::shared_ptr<Tensor> TrilBackward(const std::shared_ptr<Tensor> &dy, int64_t diagonal) {
+    return ApplyTriangle<aclnnTrilGetWorkspaceSize, aclnnTril>("TrilBackward", dy, diagonal);
+}
+
+std::shared_ptr<Tensor> TriuForward(const std::shared_ptr<Tensor> &input, int64_t diagonal) {
+    return ApplyTriangle<aclnnTriuGetWorkspaceSize, aclnnTriu>("TriuForward", input, diagonal);
+}
+
+std::shared_ptr<Tensor> TriuBackward(const std::shared_ptr<Tensor> &dy, int64_t diagonal) {
+    return ApplyTriangle<aclnnTriuGetWorkspaceSize, aclnnTriu>("TriuBackward", dy, diagonal);
 }
 
 void CheckRepeatAxis(int64_t dim, size_t rank) {
@@ -395,7 +448,11 @@ std::shared_ptr<Tensor> RepeatInterleaveBackward(const std::shared_ptr<Tensor> &
 }
 
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, OuterForward, OuterForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, OuterBackward, OuterBackward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, TrilForward, TrilForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, TrilBackward, TrilBackward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, TriuForward, TriuForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, TriuBackward, TriuBackward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, RepeatInterleaveForward, RepeatInterleaveForward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, RepeatInterleaveBackward, RepeatInterleaveBackward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, SumForward, SumForward)
