@@ -1,0 +1,2126 @@
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "glog/logging.h"
+
+#include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/function.h"
+#include "infini_train/include/autograd/normalization.h"
+#include "infini_train/include/common/hook.h"
+#include "infini_train/include/core/ccl/ccl.h"
+#include "infini_train/include/core/ccl/ccl_common.h"
+#include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/nn/functional.h"
+#include "infini_train/include/nn/init.h"
+#include "infini_train/include/nn/modules/activations.h"
+#include "infini_train/include/nn/modules/linear.h"
+#include "infini_train/include/nn/modules/loss.h"
+#include "infini_train/include/nn/modules/normalization.h"
+#include "infini_train/include/nn/modules/sparse.h"
+#include "infini_train/include/nn/modules/transformer/causal_self_attention.h"
+#include "infini_train/include/nn/parallel/global.h"
+#include "infini_train/include/nn/parallel/process_group.h"
+#include "infini_train/include/nn/parallel/tensor_parallel.h"
+#include "infini_train/include/nn/parallel/utils.h"
+#include "infini_train/include/nn/parallel/work.h"
+#include "infini_train/include/optimizer.h"
+#include "infini_train/include/scalar.h"
+#include "infini_train/include/tensor.h"
+
+#include "infini_train_ascend/backend.h"
+
+namespace {
+
+void CheckGradientAccumulationAndSgd(infini_train::Device device) {
+    using infini_train::DataType;
+    using infini_train::Device;
+    using infini_train::Tensor;
+
+    const std::vector<int64_t> shape{2, 2};
+    const std::array<float, 4> initial{1, -2, 3, 4};
+    const std::array<float, 4> first{2, -1, 3, -4};
+    const std::array<float, 4> second{-4, 2, 5, -3};
+    const auto make = [&](const auto &values) {
+        return std::make_shared<Tensor>(values.data(), shape, DataType::kFLOAT32, device);
+    };
+    auto param = make(initial)->RequiresGrad();
+    (param * 2.0f)->Backward(make(first));
+    (param * -0.5f)->Backward(make(second));
+    CHECK(param->grad() && param->grad()->Dims() == shape && param->grad()->Dtype() == DataType::kFLOAT32);
+    const auto before_step = param->grad()->To(Device());
+    const auto *gradient = static_cast<const float *>(before_step.DataPtr());
+    std::array<float, 4> expected_grad;
+    for (size_t i = 0; i < expected_grad.size(); ++i) {
+        expected_grad[i] = 2.0f * first[i] - 0.5f * second[i];
+        CHECK_EQ(gradient[i], expected_grad[i]);
+    }
+    std::cout << "PASS: two backward passes accumulate exactly into the same leaf gradient" << std::endl;
+
+    constexpr float rate = 0.25f;
+    infini_train::optimizers::SGD sgd(std::vector<std::shared_ptr<Tensor>>{param}, rate);
+    const auto *grad_storage = param->grad()->DataPtr();
+    sgd.Step();
+    CHECK_EQ(param->grad()->DataPtr(), grad_storage);
+    const auto host_param = param->Detach()->To(Device());
+    const auto host_grad = param->grad()->To(Device());
+    const auto *updated = static_cast<const float *>(host_param.DataPtr());
+    const auto *unchanged_gradient = static_cast<const float *>(host_grad.DataPtr());
+    for (size_t i = 0; i < initial.size(); ++i) {
+        CHECK_EQ(updated[i], initial[i] - rate * expected_grad[i]);
+        CHECK_EQ(unchanged_gradient[i], expected_grad[i]);
+    }
+    std::cout << "PASS: SGD subtracts learning rate times accumulated gradient in place" << std::endl;
+}
+
+void CheckAdamUpdate(infini_train::Device device) {
+    using infini_train::DataType;
+    using infini_train::Device;
+    using infini_train::Tensor;
+    using infini_train::optimizers::Adam;
+
+    const std::vector<int64_t> shape{2, 2};
+    const std::array<float, 4> initial{1, -2, 3, 4};
+    const std::array<std::array<float, 4>, 2> gradients{{{2, -1, 0.5f, -4}, {-3, 0.75f, 1.25f, -0.5f}}};
+    const auto make = [&](const auto &values, Device target) {
+        return std::make_shared<Tensor>(values.data(), shape, DataType::kFLOAT32, target);
+    };
+    const auto check = [&](Tensor &actual, const Tensor &expected) {
+        CHECK(actual.Dims() == shape && actual.Dtype() == DataType::kFLOAT32 && actual.GetDevice() == device);
+        const auto host = actual.Detach()->To(Device());
+        const auto *data = static_cast<const float *>(host.DataPtr());
+        const auto *want = static_cast<const float *>(expected.DataPtr());
+        for (size_t i = 0; i < initial.size(); ++i) {
+            CHECK_LE(std::abs(data[i] - want[i]), 2e-6f)
+                << "Adam element " << i << " actual " << data[i] << " expected " << want[i];
+        }
+    };
+    auto host_param = make(initial, Device());
+    auto dev_param = make(initial, device);
+    constexpr float rate = 0.125f, beta1 = 0.75f, beta2 = 0.875f, eps = 0.04f;
+    Adam cpu(std::vector<std::shared_ptr<Tensor>>{host_param}, rate, beta1, beta2, eps);
+    Adam ascend(std::vector<std::shared_ptr<Tensor>>{dev_param}, rate, beta1, beta2, eps);
+    for (const auto &gradient : gradients) {
+        host_param->set_grad(make(gradient, Device()));
+        dev_param->set_grad(make(gradient, device));
+        cpu.Step();
+        ascend.Step();
+        check(*dev_param, *host_param);
+        const auto host_state = cpu.StateDict();
+        const auto dev_state = ascend.StateDict();
+        check(*dev_state.at("adam.m.0"), *host_state.at("adam.m.0"));
+        check(*dev_state.at("adam.v.0"), *host_state.at("adam.v.0"));
+    }
+    std::cout << "PASS: two fused Adam steps match CPU parameters and both moments" << std::endl;
+}
+
+void CheckCrossEntropy(infini_train::Device device) {
+    using infini_train::DataType;
+    using infini_train::Device;
+    using infini_train::Tensor;
+    using infini_train::nn::Linear;
+
+    const std::vector<int64_t> shape{2, 2, 3};
+    const std::array<float, 12> values{224, 222, 220, 2, -1, 0, -220, -222, -224, 1, 4, -3};
+    const std::array<int64_t, 4> ids{2, 0, 1, 1};
+    constexpr float upstream = 1.25f;
+    const std::vector<int64_t> scalar_shape;
+    const auto make_seed = [&](Device target, DataType dtype) {
+        auto fp32 = std::make_shared<Tensor>(&upstream, scalar_shape, DataType::kFLOAT32, target);
+        return dtype == DataType::kFLOAT32 ? fp32 : std::make_shared<Tensor>(fp32->To(dtype));
+    };
+    const auto make_labels = [&](DataType dtype) {
+        auto labels = std::make_shared<Tensor>(std::vector<int64_t>{2, 2}, dtype, Device());
+        if (dtype == DataType::kINT64) {
+            std::copy(ids.begin(), ids.end(), static_cast<int64_t *>(labels->DataPtr()));
+        } else {
+            std::copy(ids.begin(), ids.end(), static_cast<uint8_t *>(labels->DataPtr()));
+        }
+        return labels;
+    };
+    const auto check = [device](Tensor &actual, const Tensor &expected, DataType dtype, float tolerance) {
+        CHECK(actual.Dims() == expected.Dims() && actual.Dtype() == dtype && actual.GetDevice() == device);
+        const auto host = actual.To(DataType::kFLOAT32).To(Device());
+        const auto *data = static_cast<const float *>(host.DataPtr());
+        const auto *want = static_cast<const float *>(expected.DataPtr());
+        for (size_t i = 0; i < actual.NumElements(); ++i) {
+            CHECK_LE(std::abs(data[i] - want[i]), tolerance) << "CrossEntropy element " << i;
+        }
+    };
+
+    infini_train::nn::CrossEntropyLoss loss_fn;
+    for (const auto label_dtype : {DataType::kINT64, DataType::kUINT8}) {
+        const auto dtype = label_dtype == DataType::kINT64 ? DataType::kFLOAT32 : DataType::kBFLOAT16;
+        const auto tolerance = dtype == DataType::kFLOAT32 ? 2e-6f : 8e-3f;
+        const auto host_labels = make_labels(label_dtype);
+        auto labels = std::make_shared<Tensor>(host_labels->To(device));
+        auto host_logits = std::make_shared<Tensor>(values.data(), shape, DataType::kFLOAT32, Device())->RequiresGrad();
+        auto expected = loss_fn({host_logits, host_labels}).at(0);
+        expected->Backward(make_seed(Device(), DataType::kFLOAT32));
+
+        auto logits = std::make_shared<Tensor>(values.data(), shape, DataType::kFLOAT32, device);
+        if (dtype == DataType::kBFLOAT16) {
+            logits = std::make_shared<Tensor>(logits->To(dtype));
+        }
+        logits->RequiresGrad();
+        auto loss = loss_fn({logits, labels}).at(0);
+        check(*loss, *expected, dtype, tolerance);
+        loss->Backward(make_seed(device, dtype));
+        CHECK(logits->grad());
+        check(*logits->grad(), *host_logits->grad(), dtype, tolerance);
+    }
+    std::cout << "PASS: indexed CrossEntropy loss and logits gradient match CPU for INT64 and UINT8 labels"
+              << std::endl;
+
+    const std::array<float, 9> weights{0.5f, 0, 0, 0, 0.5f, 0, 0, 0, 0.5f};
+    const Tensor host_weight(weights.data(), {3, 3}, DataType::kFLOAT32, Device());
+    auto host_labels = make_labels(DataType::kINT64);
+    auto dev_labels = std::make_shared<Tensor>(host_labels->To(device));
+    Linear host_linear(3, 3, false, Device());
+    Linear device_linear(3, 3, false, device);
+    host_linear.parameter(Linear::kParamWeightName)->CopyFrom(host_weight);
+    device_linear.parameter(Linear::kParamWeightName)->CopyFrom(host_weight);
+    auto host_input = std::make_shared<Tensor>(values.data(), shape, DataType::kFLOAT32, Device())->RequiresGrad();
+    auto dev_input = std::make_shared<Tensor>(values.data(), shape, DataType::kFLOAT32, device)->RequiresGrad();
+    auto expected = loss_fn({host_linear({host_input}).at(0), host_labels}).at(0);
+    auto loss = loss_fn({device_linear({dev_input}).at(0), dev_labels}).at(0);
+    expected->Backward();
+    loss->Backward();
+    check(*loss, *expected, DataType::kFLOAT32, 2e-6f);
+    check(*dev_input->grad(), *host_input->grad(), DataType::kFLOAT32, 2e-6f);
+    check(*device_linear.parameter(Linear::kParamWeightName)->grad(),
+          *host_linear.parameter(Linear::kParamWeightName)->grad(), DataType::kFLOAT32, 3e-5f);
+    std::cout << "PASS: Linear and CrossEntropy match CPU loss, input gradient and weight gradient" << std::endl;
+}
+
+void CheckNewGelu(infini_train::Device device) {
+    using infini_train::DataType;
+    using infini_train::Device;
+    using infini_train::Tensor;
+
+    const std::vector<int64_t> shape{2, 3};
+    const std::array<float, 6> values{-3.0f, -1.25f, -0.25f, 0.0f, 0.5f, 2.5f};
+    const std::array<float, 6> seed{1.0f, -2.0f, 0.5f, 4.0f, -1.5f, 2.0f};
+    const auto make_tensor = [&](const auto &data, DataType dtype, Device target) {
+        auto fp32 = std::make_shared<Tensor>(data.data(), shape, DataType::kFLOAT32, target);
+        return dtype == DataType::kFLOAT32 ? fp32 : std::make_shared<Tensor>(fp32->To(dtype));
+    };
+    infini_train::nn::NewGELU gelu;
+    auto cpu_input = make_tensor(values, DataType::kFLOAT32, Device())->RequiresGrad();
+    auto reference = gelu({cpu_input}).at(0);
+    reference->Backward(make_tensor(seed, DataType::kFLOAT32, Device()));
+
+    for (const auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+        const bool bf16 = dtype == DataType::kBFLOAT16;
+        const auto check = [&](Tensor &actual, const Tensor &expected, float tolerance) {
+            CHECK(actual.Dims() == shape && actual.Dtype() == dtype && actual.GetDevice() == device);
+            auto host = actual.To(DataType::kFLOAT32).To(Device());
+            const auto *readback = static_cast<const float *>(host.DataPtr());
+            const auto *want = static_cast<const float *>(expected.DataPtr());
+            for (size_t i = 0; i < values.size(); ++i) {
+                CHECK_LE(std::abs(readback[i] - want[i]), tolerance) << "NewGELU element " << i;
+            }
+        };
+        auto input = make_tensor(values, dtype, device)->RequiresGrad();
+        auto output = gelu({input}).at(0);
+        check(*output, *reference, bf16 ? 8e-3f : 2e-6f);
+        output->Backward(make_tensor(seed, dtype, device));
+        CHECK(input->grad() != nullptr);
+        check(*input->grad(), *cpu_input->grad(), bf16 ? 2e-2f : 2e-6f);
+        std::cout << "PASS: " << (bf16 ? "BF16" : "FP32") << " NewGELU module forward and backward match CPU"
+                  << std::endl;
+    }
+}
+
+void CheckAttentionSoftmax(infini_train::Device device) {
+    using infini_train::BF16;
+    using infini_train::DataType;
+    using infini_train::Device;
+    using infini_train::Dispatcher;
+    using infini_train::Tensor;
+    using infini_train::nn::function::Softmax;
+
+    const std::vector<int64_t> shape{1, 2, 2, 3};
+    const std::array<float, 12> scores{224, 222, 220, 2, 2, 2, -222, -224, -220, -4, 2, 3};
+    const std::array<float, 12> seed{1.00390625f, -4, 2, 2, -3, 1, 5, 3, 2, 0, -1, 4};
+    constexpr float scale = 0.5015f;
+    auto fp32_seed = std::make_shared<Tensor>(seed.data(), shape, DataType::kFLOAT32, device);
+    const auto check_values = [&](Tensor &actual, const auto &expected, DataType dtype, float tol) {
+        CHECK(actual.Dims() == shape && actual.Dtype() == dtype && actual.GetDevice() == device);
+        auto readback = actual.To(DataType::kFLOAT32).To(Device());
+        const auto *values = static_cast<const float *>(readback.DataPtr());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            CHECK_LE(std::abs(values[i] - expected[i]), tol) << "Attention element " << i;
+        }
+    };
+
+    for (const auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+        const bool bf16 = dtype == DataType::kBFLOAT16;
+        const auto round = [bf16](float value) { return bf16 ? static_cast<float>(BF16(value)) : value; };
+        auto input = std::make_shared<Tensor>(scores.data(), shape, DataType::kFLOAT32, device);
+        auto dy = fp32_seed;
+        if (bf16) {
+            input = std::make_shared<Tensor>(input->To(dtype));
+            dy = std::make_shared<Tensor>(dy->To(dtype));
+        }
+        input->RequiresGrad();
+        auto scaled = input * scale;
+        std::array<float, 12> expected_scaled;
+        for (size_t i = 0; i < scores.size(); ++i) {
+            expected_scaled[i] = round(round(scores[i]) * round(scale));
+        }
+        check_values(*scaled, expected_scaled, dtype, 0.0f);
+
+        auto probabilities = Softmax(scaled, -1);
+        CHECK(probabilities->Dims() == shape && probabilities->Dtype() == dtype && probabilities->GetDevice() == device);
+        auto host = probabilities->To(DataType::kFLOAT32).To(Device());
+        const auto *p = static_cast<const float *>(host.DataPtr());
+        std::array<float, 12> expected_grad, expected_mixed_grad;
+        for (size_t row = 0; row < scores.size(); row += 3) {
+            // The first row would overflow a naive FP32 exponential after scaling.
+            const double max_score = std::max({expected_scaled[row], expected_scaled[row + 1], expected_scaled[row + 2]});
+            double exp_sum = 0.0, prob_sum = 0.0, dot = 0.0, mixed_dot = 0.0;
+            std::array<double, 3> exps;
+            for (size_t col = 0; col < exps.size(); ++col) {
+                const size_t i = row + col;
+                exps[col] = std::exp(expected_scaled[i] - max_score);
+                exp_sum += exps[col];
+                prob_sum += p[i];
+                dot += static_cast<double>(p[i]) * round(seed[i]);
+                mixed_dot += static_cast<double>(p[i]) * seed[i];
+            }
+            CHECK_LE(std::abs(prob_sum - 1.0), bf16 ? 4e-3 : 1e-6);
+            for (size_t col = 0; col < exps.size(); ++col) {
+                const size_t i = row + col;
+                CHECK_LE(std::abs(p[i] - exps[col] / exp_sum), bf16 ? 2e-3 : 1e-6) << "Softmax element " << i;
+                const float dx = static_cast<float>(p[i] * (round(seed[i]) - dot));
+                expected_grad[i] = round(round(dx) * round(scale));
+                expected_mixed_grad[i] = static_cast<float>(p[i] * (seed[i] - mixed_dot));
+            }
+        }
+
+        probabilities->Backward(dy);
+        CHECK(input->grad() != nullptr);
+        check_values(*input->grad(), expected_grad, dtype, bf16 ? 8e-3f : 1e-6f);
+        std::cout << "PASS: " << (bf16 ? "BF16" : "FP32")
+                  << " attention score scaling and last-axis Softmax match reference values, row sums and gradients"
+                  << std::endl;
+
+        if (bf16) {
+            auto mixed_grad = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+                {device.type(), "SoftmaxBackward"}, fp32_seed, probabilities, int64_t{-1});
+            check_values(*mixed_grad, expected_mixed_grad, DataType::kFLOAT32, 1e-6f);
+            auto scaled_grad = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+                {device.type(), "MulScalarBackward"}, mixed_grad, scale);
+            for (auto &value : expected_mixed_grad) {
+                value *= scale;
+            }
+            check_values(*scaled_grad, expected_mixed_grad, DataType::kFLOAT32, 1e-6f);
+            std::cout << "PASS: BF16 Softmax probabilities preserve FP32 upstream gradients through scaling"
+                      << std::endl;
+        }
+    }
+
+    const std::vector<int64_t> empty_shape{1, 2, 3, 0};
+    auto empty_input = std::make_shared<Tensor>(empty_shape, DataType::kFLOAT32, device)->RequiresGrad();
+    auto empty_output = Softmax(empty_input * scale, -1);
+    CHECK(empty_output->Dims() == empty_shape && empty_output->NumElements() == 0);
+    empty_output->Backward(std::make_shared<Tensor>(empty_shape, DataType::kFLOAT32, device));
+    CHECK(empty_input->grad() && empty_input->grad()->Dims() == empty_shape && empty_input->grad()->NumElements() == 0);
+    std::cout << "PASS: attention score scaling and Softmax handle an empty last axis" << std::endl;
+}
+
+void CheckSlice(infini_train::Device device) {
+    using infini_train::DataType;
+    using infini_train::Device;
+    using infini_train::Tensor;
+
+    const auto make_tensor = [&](std::span<const float> values, const std::vector<int64_t> &shape, DataType dtype) {
+        Tensor host(values.data(), shape, DataType::kFLOAT32);
+        auto tensor = std::make_shared<Tensor>(host.To(device));
+        return dtype == DataType::kFLOAT32 ? tensor : std::make_shared<Tensor>(tensor->To(dtype));
+    };
+    const auto check_values = [](Tensor &tensor, std::span<const float> expected) {
+        CHECK_EQ(tensor.NumElements(), expected.size());
+        const auto host = tensor.To(DataType::kFLOAT32).To(Device());
+        const auto *actual = static_cast<const float *>(host.DataPtr());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            CHECK_EQ(actual[i], expected[i]) << "Slice value at flat index " << i;
+        }
+    };
+
+    const std::vector<int64_t> qkv_shape{2, 2, 6};
+    const std::vector<int64_t> head_shape{2, 2, 2};
+    std::array<float, 24> qkv_values{};
+    for (size_t i = 0; i < qkv_values.size(); ++i) { qkv_values[i] = i + 1; }
+    const std::array<float, 8> seed{1, 2, 3, 5, 7, 11, 13, 17};
+    for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+        auto input = make_tensor(qkv_values, qkv_shape, DataType::kFLOAT32)->RequiresGrad();
+        std::shared_ptr<Tensor> qkv;
+        if (dtype == DataType::kBFLOAT16) {
+            // Keep the leaf in FP32 and produce a BF16 QKV activation through autocast.
+            std::array<float, 72> projection_values{};
+            for (size_t i = 0; i < 6; ++i) {
+                projection_values[i * 7] = 1;
+                projection_values[36 + i * 7] = 1;
+            }
+            auto projection = make_tensor(projection_values, {2, 6, 6}, DataType::kFLOAT32);
+            infini_train::AutocastGuard autocast(device.type());
+            qkv = input->Matmul(projection);
+        } else {
+            qkv = input->View(qkv_shape);
+        }
+        const auto q = qkv->Slice(2, 0, 2);
+        const auto k = qkv->Slice(2, 2, 4);
+        const auto v = qkv->Slice(2, 4, 6);
+        for (const auto &part : {q, k, v}) { CHECK(part->Dims() == head_shape && part->Dtype() == dtype); }
+        check_values(*q, std::array<float, 8>{1, 2, 7, 8, 13, 14, 19, 20});
+        check_values(*k, std::array<float, 8>{3, 4, 9, 10, 15, 16, 21, 22});
+        check_values(*v, std::array<float, 8>{5, 6, 11, 12, 17, 18, 23, 24});
+
+        auto combined = q + k * 2.0f + v * 3.0f;
+        // Matmul produces FP32 intermediate gradients even when the root and seed are BF16.
+        auto identity = make_tensor(std::array<float, 8>{1, 0, 0, 1, 1, 0, 0, 1}, head_shape, dtype);
+        combined->Matmul(identity)->Backward(make_tensor(seed, head_shape, dtype));
+        CHECK(input->grad() && input->grad()->Dims() == qkv_shape);
+        CHECK(input->grad()->Dtype() == DataType::kFLOAT32);
+        check_values(*input->grad(), std::array<float, 24>{1, 2,  2,  4,  3,  6,  3,  5,  6,  10, 9,  15,
+                                                           7, 11, 14, 22, 21, 33, 13, 17, 26, 34, 39, 51});
+    }
+    std::cout << "PASS: FP32 and BF16 QKV slices merge three FP32 gradients into the original shape" << std::endl;
+
+    const std::vector<int64_t> mask_shape{1, 1, 4, 5};
+    const std::vector<int64_t> cropped_shape{1, 1, 2, 3};
+    std::array<float, 20> mask_values{};
+    for (size_t i = 0; i < mask_values.size(); ++i) { mask_values[i] = i + 1; }
+    for (auto dtype : {DataType::kFLOAT32, DataType::kFLOAT16, DataType::kBFLOAT16}) {
+        auto mask = make_tensor(mask_values, mask_shape, dtype)->RequiresGrad();
+        auto crop = mask->Slice({0, 0, 1, 0}, {1, 1, 4, 5}, {1, 1, 2, 2});
+        CHECK(crop->Dims() == cropped_shape && crop->Dtype() == dtype);
+        check_values(*crop, std::array<float, 6>{6, 8, 10, 16, 18, 20});
+        constexpr std::array<float, 6> cropped_seed{2, 3, 5, 7, 11, 13};
+        crop->Backward(make_tensor(cropped_seed, cropped_shape, dtype));
+        CHECK(mask->grad() && mask->grad()->Dims() == mask_shape && mask->grad()->Dtype() == dtype);
+        check_values(*mask->grad(),
+                     std::array<float, 20>{0, 0, 0, 0, 0, 2, 0, 3, 0, 5, 0, 0, 0, 0, 0, 7, 0, 11, 0, 13});
+    }
+    std::cout << "PASS: FP32, FP16 and BF16 stepped mask slices scatter gradients and zero untouched entries"
+              << std::endl;
+
+    auto mask = make_tensor(mask_values, mask_shape, DataType::kFLOAT32)->RequiresGrad();
+    auto empty = mask->Slice(2, 4, 4);
+    const std::vector<int64_t> empty_shape{1, 1, 0, 5};
+    CHECK(empty->Dims() == empty_shape && empty->NumElements() == 0);
+    empty->Backward(std::make_shared<Tensor>(empty_shape, DataType::kFLOAT32, device));
+    CHECK(mask->grad() && mask->grad()->Dims() == mask_shape);
+    check_values(*mask->grad(), std::array<float, 20>{});
+    auto empty_input = std::make_shared<Tensor>(empty_shape, DataType::kFLOAT32, device)->RequiresGrad();
+    auto empty_output = empty_input->Slice(3, 1, 5, 2);
+    const std::vector<int64_t> stepped_empty_shape{1, 1, 0, 2};
+    CHECK(empty_output->Dims() == stepped_empty_shape && empty_output->NumElements() == 0);
+    empty_output->Backward(std::make_shared<Tensor>(stepped_empty_shape, DataType::kFLOAT32, device));
+    CHECK(empty_input->grad() && empty_input->grad()->Dims() == empty_shape);
+    std::cout << "PASS: empty slices return the right shape and zero input gradients" << std::endl;
+}
+
+void CheckTranspose(infini_train::Device device) {
+    using infini_train::DataType;
+    using infini_train::Device;
+    using infini_train::Tensor;
+
+    const auto make_tensor = [device](std::span<const float> values, const std::vector<int64_t> &shape, DataType dtype) {
+        auto fp32 = std::make_shared<Tensor>(values.data(), shape, DataType::kFLOAT32, device);
+        return dtype == DataType::kFLOAT32 ? fp32 : std::make_shared<Tensor>(fp32->To(dtype));
+    };
+    const auto check_values = [device](Tensor &tensor, const std::vector<int64_t> &shape, DataType dtype,
+                                       std::span<const float> expected) {
+        CHECK(tensor.Dims() == shape && tensor.Dtype() == dtype && tensor.GetDevice() == device);
+        CHECK_EQ(tensor.NumElements(), expected.size());
+        const auto host = tensor.To(DataType::kFLOAT32).To(Device());
+        const auto *actual = static_cast<const float *>(host.DataPtr());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            CHECK_EQ(actual[i], expected[i]) << "Transpose value at flat index " << i;
+        }
+    };
+
+    const std::vector<int64_t> input_shape{2, 3, 2, 2};
+    const std::vector<int64_t> head_shape{2, 2, 3, 2};
+    const std::vector<int64_t> key_shape{2, 2, 2, 3};
+    const std::vector<int64_t> merged_shape{2, 3, 4};
+    const std::array<float, 24> values{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+                                       13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24};
+    const std::array<float, 24> expected_heads{1, 2, 5, 6, 9, 10, 3, 4, 7, 8, 11, 12,
+                                               13, 14, 17, 18, 21, 22, 15, 16, 19, 20, 23, 24};
+    const std::array<float, 24> expected_keys{1, 5, 9, 2, 6, 10, 3, 7, 11, 4, 8, 12,
+                                              13, 17, 21, 14, 18, 22, 15, 19, 23, 16, 20, 24};
+    const std::array<float, 24> expected_grad{1, 4, 7, 10, 2, 5, 8, 11, 3, 6, 9, 12,
+                                              13, 16, 19, 22, 14, 17, 20, 23, 15, 18, 21, 24};
+    for (const auto dtype : {DataType::kFLOAT32, DataType::kFLOAT16, DataType::kBFLOAT16}) {
+        auto input = make_tensor(values, input_shape, dtype)->RequiresGrad();
+        auto heads = input->Transpose(1, 2);
+        check_values(*heads, head_shape, dtype, expected_heads);
+        auto keys = heads->Transpose(-2, -1);
+        check_values(*keys, key_shape, dtype, expected_keys);
+        keys->Backward(make_tensor(values, key_shape, dtype));
+        CHECK(input->grad() != nullptr);
+        check_values(*input->grad(), input_shape, dtype, expected_grad);
+
+        auto head_input = heads->Detach()->RequiresGrad();
+        auto merged = head_input->Transpose(1, 2)->Contiguous()->View(merged_shape);
+        check_values(*merged, merged_shape, dtype, values);
+        merged->Backward(make_tensor(values, merged_shape, dtype));
+        CHECK(head_input->grad() != nullptr);
+        check_values(*head_input->grad(), head_shape, dtype, expected_heads);
+    }
+    std::cout << "PASS: FP32, FP16 and BF16 attention transposes and contiguous head merge preserve values and gradients"
+              << std::endl;
+
+    {
+        constexpr float a = 1.0f + 1.0f / 128.0f;
+        const std::vector<int64_t> matrix_shape{2, 3};
+        const std::vector<int64_t> transposed_shape{3, 2};
+        auto input = make_tensor(std::array<float, 6>{1, 2, 3, 4, 5, 6}, matrix_shape, DataType::kFLOAT32)
+                         ->RequiresGrad();
+        auto identity = make_tensor(std::array<float, 9>{1, 0, 0, 0, 1, 0, 0, 0, 1}, {3, 3}, DataType::kFLOAT32);
+        auto scale = make_tensor(std::array<float, 4>{a, 0, 0, a}, {2, 2}, DataType::kFLOAT32);
+        infini_train::AutocastGuard autocast(device.type(), DataType::kBFLOAT16);
+        auto transposed = input->Matmul(identity)->Transpose(-2, -1);
+        CHECK(transposed->Dtype() == DataType::kBFLOAT16);
+        auto output = transposed->Matmul(scale);
+        autocast.Disable();
+
+        std::shared_ptr<Tensor> transpose_grad;
+        auto hook = transposed->grad_fn()->RegisterBackwardPostHook(
+            [&](auto *, const auto &grad_inputs, const auto &) { transpose_grad = grad_inputs.at(0); });
+        // Inspect before the upstream Matmul casts the gradient for its own computation.
+        const std::array<float, 6> seed{a, 2, 3, 4, 5, 6};
+        output->Backward(make_tensor(seed, transposed_shape, DataType::kBFLOAT16));
+        CHECK(transpose_grad && input->grad());
+        check_values(*transpose_grad, matrix_shape, DataType::kFLOAT32,
+                     std::array<float, 6>{a * a, 3 * a, 5 * a, 2 * a, 4 * a, 6 * a});
+        hook->Remove();
+    }
+    std::cout << "PASS: BF16 Transpose preserves an unrounded FP32 Matmul gradient" << std::endl;
+
+    auto identity_input = make_tensor(values, input_shape, DataType::kFLOAT32)->RequiresGrad();
+    auto identity = identity_input->Transpose(1, -3);
+    CHECK_NE(identity->DataPtr(), identity_input->DataPtr());
+    check_values(*identity, input_shape, DataType::kFLOAT32, values);
+    identity->Backward(make_tensor(values, input_shape, DataType::kFLOAT32));
+    CHECK(identity_input->grad() != nullptr);
+    check_values(*identity_input->grad(), input_shape, DataType::kFLOAT32, values);
+
+    const std::vector<int64_t> empty_shape{2, 0, 3, 2};
+    const std::vector<int64_t> empty_output_shape{2, 3, 0, 2};
+    auto empty = std::make_shared<Tensor>(empty_shape, DataType::kFLOAT32, device)->RequiresGrad();
+    auto empty_output = empty->Transpose(1, 2);
+    check_values(*empty_output, empty_output_shape, DataType::kFLOAT32, {});
+    empty_output->Backward(std::make_shared<Tensor>(empty_output_shape, DataType::kFLOAT32, device));
+    CHECK(empty->grad() != nullptr);
+    check_values(*empty->grad(), empty_shape, DataType::kFLOAT32, {});
+    std::cout << "PASS: Transpose handles equal axes and empty tensors in forward and backward" << std::endl;
+}
+
+void CheckCausalMask(infini_train::Device device) {
+    using infini_train::DataType;
+    using infini_train::Device;
+    using infini_train::Tensor;
+    using infini_train::nn::function::Ones;
+    using infini_train::nn::function::Softmax;
+    using infini_train::nn::function::Tril;
+
+    const auto make_tensor = [device](std::span<const float> values, const std::vector<int64_t> &shape, DataType dtype) {
+        auto fp32 = std::make_shared<Tensor>(values.data(), shape, DataType::kFLOAT32, device);
+        return dtype == DataType::kFLOAT32 ? fp32 : std::make_shared<Tensor>(fp32->To(dtype));
+    };
+    const auto check_values = [device](Tensor &tensor, const std::vector<int64_t> &shape, DataType dtype,
+                                       std::span<const float> expected) {
+        CHECK(tensor.Dims() == shape && tensor.Dtype() == dtype && tensor.GetDevice() == device);
+        CHECK_EQ(tensor.NumElements(), expected.size());
+        const auto host = tensor.To(DataType::kFLOAT32).To(Device());
+        const auto *actual = static_cast<const float *>(host.DataPtr());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            CHECK_EQ(actual[i], expected[i]) << "Mask element " << i;
+        }
+    };
+
+    // Follow GPT-2's CPU buffer construction and device-side crop and compare.
+    auto host_triangular = Tril(Ones({4, 4}))->View({1, 1, 4, 4});
+    auto triangular = std::make_shared<Tensor>(host_triangular->To(device));
+    auto causal_mask = triangular->Slice({0, 0, 0, 0}, {1, 1, 3, 3}, {1, 1, 1, 1}) == 0.0f;
+    check_values(*causal_mask, {1, 1, 3, 3}, DataType::kFLOAT32, std::array<float, 9>{0, 1, 1, 0, 0, 1, 0, 0, 0});
+    const std::vector<int64_t> score_shape{2, 2, 3, 3};
+    std::array<float, 36> scores{}, seed{};
+    for (size_t i = 0; i < scores.size(); ++i) {
+        scores[i] = static_cast<float>(i % 13) * 0.25f - 1.0f;
+        seed[i] = static_cast<float>(i % 7) - 3.0f;
+    }
+    constexpr float neg_inf = -std::numeric_limits<float>::infinity();
+    auto masked_scores = scores;
+    for (size_t i = 0; i < scores.size(); ++i) {
+        if (i % 3 > (i / 3) % 3) {
+            masked_scores[i] = neg_inf;
+        }
+    }
+    for (const auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+        const bool bf16 = dtype == DataType::kBFLOAT16;
+        auto input = make_tensor(scores, score_shape, dtype)->RequiresGrad();
+        auto masked = input->MaskedFill(causal_mask, neg_inf);
+        CHECK_NE(masked->DataPtr(), input->DataPtr());
+        check_values(*masked, score_shape, dtype, masked_scores);
+        check_values(*input, score_shape, dtype, scores);
+        auto probabilities = Softmax(masked, -1);
+        auto host_probs = probabilities->To(DataType::kFLOAT32).To(Device());
+        const auto *p = static_cast<const float *>(host_probs.DataPtr());
+        probabilities->Backward(make_tensor(seed, score_shape, dtype));
+        CHECK(input->grad() && input->grad()->Dims() == score_shape && input->grad()->Dtype() == dtype);
+        auto host_grad = input->grad()->To(DataType::kFLOAT32).To(Device());
+        const auto *dx = static_cast<const float *>(host_grad.DataPtr());
+        for (size_t row = 0; row < scores.size() / 3; ++row) {
+            const size_t query = row % 3;
+            const size_t start = row * 3;
+            double sum = 0.0, dot = 0.0, exp_sum = 0.0;
+            for (size_t col = 0; col <= query; ++col) {
+                exp_sum += std::exp(static_cast<double>(scores[start + col]));
+            }
+            for (size_t col = 0; col < 3; ++col) {
+                const size_t i = start + col;
+                sum += p[i];
+                dot += static_cast<double>(p[i]) * seed[i];
+                if (col > query) {
+                    CHECK_EQ(p[i], 0.0f);
+                    CHECK_EQ(dx[i], 0.0f);
+                } else {
+                    const auto want = std::exp(static_cast<double>(scores[i])) / exp_sum;
+                    CHECK_LE(std::abs(p[i] - want), bf16 ? 2e-3 : 1e-6);
+                }
+            }
+            CHECK_LE(std::abs(sum - 1.0), bf16 ? 4e-3 : 1e-6);
+            for (size_t col = 0; col <= query; ++col) {
+                const size_t i = start + col;
+                CHECK_LE(std::abs(dx[i] - p[i] * (seed[i] - dot)), bf16 ? 8e-3 : 1e-6);
+            }
+        }
+    }
+    std::cout << "PASS: FP32 and BF16 causal masks broadcast across batches and heads before Softmax" << std::endl;
+
+    const std::vector<int64_t> broadcast_shape{2, 3, 2};
+    const std::array<float, 12> values{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    auto leading = make_tensor(std::array<float, 2>{1, 2}, {2, 1}, DataType::kFLOAT32);
+    Tensor host_bool({1, 3, 1}, DataType::kBOOL, Device());
+    const std::array<bool, 3> boolean_values{true, false, true};
+    std::copy(boolean_values.begin(), boolean_values.end(), static_cast<bool *>(host_bool.DataPtr()));
+    auto trailing = std::make_shared<Tensor>(host_bool.To(device));
+    for (const auto &mask : {leading, trailing}) {
+        const bool lead = mask.get() == leading.get();
+        // Use nonzero upstream gradients at masked positions to exercise MaskBackward itself.
+        auto input = make_tensor(values, broadcast_shape, DataType::kFLOAT16)->RequiresGrad();
+        auto filled = input->MaskedFill(mask, -17.0f);
+        auto expected_output = values;
+        auto expected_grad = values;
+        for (size_t i = 0; i < values.size(); ++i) {
+            if (lead ? i < 6 : (i / 2) % 3 != 1) {
+                expected_output[i] = -17.0f;
+                expected_grad[i] = 0.0f;
+            }
+        }
+        check_values(*filled, broadcast_shape, DataType::kFLOAT16, expected_output);
+        filled->Backward(make_tensor(values, broadcast_shape, DataType::kFLOAT16));
+        CHECK(input->grad() != nullptr);
+        check_values(*input->grad(), broadcast_shape, DataType::kFLOAT16, expected_grad);
+    }
+    std::cout << "PASS: numeric leading masks and boolean singleton masks zero only selected FP16 gradients"
+              << std::endl;
+
+    const std::vector<int64_t> empty_shape{0, 3, 2};
+    auto empty = std::make_shared<Tensor>(empty_shape, DataType::kFLOAT32, device)->RequiresGrad();
+    auto empty_mask = std::make_shared<Tensor>(std::vector<int64_t>{0, 3, 1}, DataType::kFLOAT32, device) == 0.0f;
+    auto empty_output = empty->MaskedFill(empty_mask, neg_inf);
+    check_values(*empty_output, empty_shape, DataType::kFLOAT32, {});
+    empty_output->Backward(std::make_shared<Tensor>(empty_shape, DataType::kFLOAT32, device));
+    CHECK(empty->grad() != nullptr);
+    check_values(*empty->grad(), empty_shape, DataType::kFLOAT32, {});
+    std::cout << "PASS: scalar comparison and MaskedFill preserve empty shapes" << std::endl;
+}
+
+void CheckCausalSelfAttention(infini_train::Device device) {
+    using infini_train::DataType;
+    using infini_train::Device;
+    using infini_train::Tensor;
+    using infini_train::nn::CausalSelfAttention;
+
+    const infini_train::nn::TransformerConfig config{
+        .block_size = 5,
+        .n_head = 2,
+        .n_kv_head = 2,
+        .n_embd = 4,
+        .position_embedding_type = infini_train::nn::PositionEmbeddingType::kLearnedAbsolute,
+        .add_bias_linear = true,
+    };
+    const std::vector<int64_t> shape{2, 3, 4};
+    const std::vector<int64_t> projection_shape{2, 3, 12};
+    const std::array<float, 24> values{-0.5f, 0.25f, 0.75f, -0.125f, 0.5f, -0.75f, 0.125f, -0.25f,
+                                       0.25f, 0.5f, -0.375f, 0.875f, 0.75f, -0.25f, -0.5f, 0.375f,
+                                       -0.125f, 0.625f, -0.875f, 0.25f, 0.875f, -0.5f, 0.25f, 0.5f};
+    const std::array<float, 24> seed{0.5f, 1.0f, -0.25f, 0.125f, -0.75f, 0.375f, 0.625f, -1.0f,
+                                     0.25f, -0.5f, 0.75f, -0.125f, 0.75f, -0.875f, 0.25f, 0.5f,
+                                     -0.125f, 0.5f, 0.875f, -0.375f, 0.125f, 0.625f, -0.25f, 0.875f};
+    const auto make_tensor = [&](const auto &data, Device target) {
+        return std::make_shared<Tensor>(data.data(), shape, DataType::kFLOAT32, target);
+    };
+
+    auto reference = std::make_shared<CausalSelfAttention>(config);
+    const auto ref_params = reference->NamedParameters();
+    CHECK_EQ(ref_params.size(), 4u);
+    for (size_t p = 0; p < ref_params.size(); ++p) {
+        const auto &param = ref_params[p].second;
+        std::vector<float> fixed(param->NumElements());
+        for (size_t i = 0; i < fixed.size(); ++i) {
+            fixed[i] = (static_cast<int>((i * 5 + p * 3) % 17) - 8) / 16.0f;
+        }
+        param->CopyFrom(Tensor(fixed.data(), param->Dims(), DataType::kFLOAT32, Device()));
+    }
+    auto ref_input = make_tensor(values, Device())->RequiresGrad();
+    auto ref_output = (*reference)({ref_input}).at(0);
+    ref_output->Backward(make_tensor(seed, Device()));
+    const auto state = reference->StateDict();
+
+    const auto check_close = [device](Tensor &actual, const Tensor &expected, float tolerance,
+                                      const std::string &name) {
+        CHECK(actual.Dims() == expected.Dims() && actual.Dtype() == DataType::kFLOAT32 && actual.GetDevice() == device)
+            << name;
+        const auto host = actual.Detach()->To(Device());
+        const auto *data = static_cast<const float *>(host.DataPtr());
+        const auto *want = static_cast<const float *>(expected.DataPtr());
+        float max_error = 0.0f;
+        for (size_t i = 0; i < actual.NumElements(); ++i) {
+            const float error = std::abs(data[i] - want[i]);
+            CHECK_LE(error, tolerance) << name << " element " << i << " actual " << data[i] << " expected " << want[i];
+            max_error = std::max(max_error, error);
+        }
+        return max_error;
+    };
+
+    for (const auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+        const bool bf16 = dtype == DataType::kBFLOAT16;
+        const float tolerance = bf16 ? 6e-3f : 2e-6f;
+        auto attention = std::make_shared<CausalSelfAttention>(config);
+        attention->To(device);
+        attention->LoadStateDict(state);
+        auto input = make_tensor(values, device)->RequiresGrad();
+        bool saw_qkv = false;
+        auto hook = attention->mutable_module(CausalSelfAttention::kCAttnLayerName)->RegisterForwardPostHook(
+            [&](auto *, const auto &, const auto &outputs) {
+                CHECK_EQ(outputs.size(), 1u);
+                CHECK(outputs[0]->Dims() == projection_shape && outputs[0]->Dtype() == dtype);
+                saw_qkv = true;
+            });
+
+        infini_train::AutocastGuard autocast({.enabled = bf16, .device_type = device.type(), .autocast_dtype = dtype});
+        auto output = (*attention)({input}).at(0);
+        autocast.Disable();
+        CHECK(saw_qkv);
+        hook->Remove();
+        // RowParallelLinear adds its FP32 bias after the projected activation.
+        const float output_error = check_close(*output, *ref_output, tolerance, "CausalSelfAttention output");
+        output->Backward(make_tensor(seed, device));
+        CHECK(input->grad() && ref_input->grad());
+        const float input_grad_error = check_close(*input->grad(), *ref_input->grad(), tolerance, "attention input grad");
+
+        const auto params = attention->NamedParameters();
+        CHECK_EQ(params.size(), ref_params.size());
+        float param_grad_error = 0.0f;
+        for (size_t p = 0; p < params.size(); ++p) {
+            const auto &[name, param] = params[p];
+            CHECK_EQ(name, ref_params[p].first);
+            const auto ref_grad = ref_params[p].second->grad();
+            CHECK(param->grad() && ref_grad) << name;
+            param_grad_error = std::max(param_grad_error, check_close(*param->grad(), *ref_grad, tolerance, name));
+        }
+        std::cout << "PASS: " << (bf16 ? "BF16 autocast" : "FP32")
+                  << " CausalSelfAttention matches CPU (max abs output " << output_error << ", input grad "
+                  << input_grad_error << ", parameter grads " << param_grad_error << ")" << std::endl;
+    }
+}
+
+void CheckHcclCollectives(infini_train::Device::DeviceType type) {
+    using infini_train::DataType;
+    using infini_train::Device;
+    using infini_train::Tensor;
+    using infini_train::core::DeviceGuard;
+    using infini_train::nn::parallel::ProcessGroupFactory;
+    using infini_train::nn::parallel::comm::ReduceOpType;
+
+    auto *runtime = infini_train::core::GetDeviceGuardImpl(type);
+    CHECK_EQ(runtime->DeviceCount(), 2) << "Set ASCEND_RT_VISIBLE_DEVICES to two idle physical NPUs";
+    {
+        const Device caller(type, 0);
+        DeviceGuard guard(caller);
+        auto output = std::make_shared<Tensor>(std::vector<int64_t>{4}, DataType::kFLOAT32, Device(type, 1));
+        CHECK(runtime->GetDevice() == caller);
+        // Dispatch directly because Tensor::Fill installs its own device guard.
+        infini_train::Dispatcher::Instance().Call<void>({type, "Fill"}, output, infini_train::Scalar(3.5f));
+        CHECK(runtime->GetDevice() == caller);
+        const auto host = output->To(Device());
+        const auto *data = static_cast<const float *>(host.DataPtr());
+        for (size_t i = 0; i < output->NumElements(); ++i) { CHECK_EQ(data[i], 3.5f); }
+        std::cout << "PASS: ACLNN Fill on device 1 restores the caller's device 0" << std::endl;
+    }
+
+    infini_train::nn::parallel::global::InitAllEnv(
+        /*nthread_per_process=*/2, /*tensor_parallel_size=*/1, /*sequence_parallel_enabled=*/false,
+        /*pipeline_parallel_size=*/1, /*virtual_pipeline_parallel=*/1, /*expert_parallel_size=*/1,
+        /*expert_tensor_parallel_size=*/1);
+    CHECK_EQ(infini_train::nn::parallel::global::GetWorldSize(), 2);
+    const auto *group = ProcessGroupFactory::Instance(type)->GetDefaultProcessGroup();
+    CHECK_EQ(group->GetGroupSize(), 2);
+    std::cout << "PASS: HCCL initializes a two-device ProcessGroup in one process" << std::endl;
+
+    const std::vector<int64_t> shape{4};
+    const std::array<std::array<float, 4>, 2> values{{{1.0f, 2.0f, -3.0f, 4.0f}, {5.0f, -1.0f, 7.0f, -2.0f}}};
+    const std::array<float, 8> gathered{1.0f, 2.0f, -3.0f, 4.0f, 5.0f, -1.0f, 7.0f, -2.0f};
+    struct ReductionCase {
+        ReduceOpType op;
+        const char *name;
+        std::array<float, 4> expected;
+    };
+    const std::array<ReductionCase, 3> reductions{{
+        {ReduceOpType::kSum, "SUM", {6.0f, 1.0f, 4.0f, 2.0f}},
+        {ReduceOpType::kMax, "MAX", {5.0f, 2.0f, 7.0f, 4.0f}},
+        {ReduceOpType::kAvg, "AVG", {3.0f, 0.5f, 2.0f, 1.0f}},
+    }};
+    // ProcessGroup::Broadcast is in-place. Use the CCL interface to pass distinct send and receive views.
+    auto *ccl = infini_train::core::GetCclImpl(type);
+    const int devices[]{0, 1};
+    infini_train::core::CclComm *comms[2]{};
+    ccl->CommInitAll(comms, 2, devices);
+    using CommPtr = std::unique_ptr<infini_train::core::CclComm>;
+    const CommPtr broadcast_comms[]{CommPtr(comms[0]), CommPtr(comms[1])};
+    for (const auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+        std::array<std::thread, 2> workers;
+        for (size_t rank = 0; rank < workers.size(); ++rank) {
+            workers[rank] = std::thread([&, rank]() {
+                const Device device(type, rank);
+                DeviceGuard guard(device);
+                CHECK_EQ(group->GetGroupRank(device.Rank().GlobalRank()), rank);
+                const auto make = [&](std::span<const float> data) {
+                    auto tensor = std::make_shared<Tensor>(
+                        data.data(), std::vector<int64_t>{static_cast<int64_t>(data.size())}, DataType::kFLOAT32, device);
+                    return dtype == DataType::kFLOAT32 ? tensor : std::make_shared<Tensor>(tensor->To(dtype));
+                };
+                const auto check = [&](const std::shared_ptr<Tensor> &tensor, std::span<const float> expected,
+                                       const char *operation) {
+                    CHECK(tensor->Dtype() == dtype && tensor->NumElements() == expected.size());
+                    const auto host = tensor->To(DataType::kFLOAT32).To(Device());
+                    const auto *actual = static_cast<const float *>(host.DataPtr());
+                    for (size_t i = 0; i < expected.size(); ++i) {
+                        CHECK_EQ(actual[i], expected[i]) << "HCCL " << operation << " rank " << rank << " element " << i;
+                    }
+                };
+                const auto wait = [](const std::shared_ptr<infini_train::nn::parallel::Work> &work) {
+                    CHECK(work && work->WaitNonBlocking());
+                };
+                const auto finish = [](const std::shared_ptr<infini_train::nn::parallel::Work> &work) {
+                    CHECK(work->WaitBlocking(std::chrono::seconds(10)) && work->IsSuccess());
+                };
+                const auto source = make(values[rank]);
+                const auto tensor = std::make_shared<Tensor>(shape, dtype, device);
+                for (const auto &[op, name, expected] : reductions) {
+                    // The compute stream queues the copy before the communication stream consumes it.
+                    tensor->CopyFrom(*source);
+                    const auto work = group->AllReduce(tensor, op, /*async_op=*/true);
+                    wait(work);
+                    check(tensor, expected, name);
+                    finish(work);
+                }
+
+                tensor->CopyFrom(*source);
+                const auto broadcast = group->Broadcast({tensor}, /*root_rank_in_group=*/1, /*async_op=*/true);
+                wait(broadcast);
+                check(tensor, values[1], "Broadcast");
+                finish(broadcast);
+
+                const std::array<float, 6> padded{91, 1, 2, -3, 4, -92};
+                const std::array<float, 6> empty{81, 0, 0, 0, 0, -82};
+                const auto send = make(padded);
+                const auto recv = make(empty);
+                const auto offset = infini_train::kDataTypeToSize.at(dtype);
+                Tensor input(*send, offset, shape);
+                Tensor result(*recv, offset, shape);
+                CHECK_NE(reinterpret_cast<uintptr_t>(input.DataPtr()) % 64, 0u);
+                ccl->Broadcast(rank == 0 ? input.DataPtr() : nullptr, result.DataPtr(), input.NumElements(), dtype,
+                               /*root=*/0, broadcast_comms[rank].get(), runtime->GetStream(device));
+                check(recv, std::array<float, 6>{81, 1, 2, -3, 4, -82}, "unaligned Broadcast output");
+                check(send, padded, "unaligned Broadcast source");
+
+                const auto output = std::make_shared<Tensor>(std::vector<int64_t>{8}, dtype, device);
+                const auto gather = group->AllGather(output, source, /*async_op=*/true);
+                wait(gather);
+                check(output, gathered, "AllGather");
+                finish(gather);
+
+                const auto shard = std::make_shared<Tensor>(std::vector<int64_t>{2}, dtype, device);
+                const auto scatter = group->ReduceScatter(shard, source, ReduceOpType::kSum, /*async_op=*/true);
+                wait(scatter);
+                check(shard, std::span(reductions[0].expected).subspan(rank * 2, 2), "ReduceScatter SUM");
+                finish(scatter);
+
+                // ZeRO uses a rank-local view of the full buffer for both collectives.
+                constexpr int64_t shard_count = 32;
+                std::array<float, 2 * shard_count> full_values;
+                std::fill_n(full_values.begin(), shard_count, values[rank][0]);
+                std::fill_n(full_values.begin() + shard_count, shard_count, values[rank][1]);
+                const auto full = make(full_values);
+                const auto local = std::make_shared<Tensor>(
+                    *full, rank * shard_count * infini_train::kDataTypeToSize.at(dtype),
+                    std::vector<int64_t>{shard_count});
+                const auto mean = group->ReduceScatter(local, full, ReduceOpType::kAvg, /*async_op=*/true);
+                wait(mean);
+                std::array<float, shard_count> expected_shard;
+                expected_shard.fill(reductions[2].expected[rank]);
+                check(local, expected_shard, "in-place ReduceScatter AVG");
+                finish(mean);
+
+                CHECK(!group->AllGather(full, local, /*async_op=*/false));
+                std::array<float, 2 * shard_count> expected_full;
+                std::fill_n(expected_full.begin(), shard_count, reductions[2].expected[0]);
+                std::fill_n(expected_full.begin() + shard_count, shard_count, reductions[2].expected[1]);
+                check(full, expected_full, "in-place AllGather");
+            });
+        }
+        for (auto &worker : workers) {
+            worker.join();
+        }
+        const auto *precision = dtype == DataType::kFLOAT32 ? "FP32" : "BF16";
+        for (const auto &reduction : reductions) {
+            std::cout << "PASS: " << precision << " HCCL AllReduce " << reduction.name << std::endl;
+        }
+        for (const auto *operation : {"Broadcast from rank 1", "unaligned non-in-place Broadcast with sentinels",
+                                      "AllGather in rank order", "ReduceScatter SUM", "in-place ReduceScatter AVG",
+                                      "in-place AllGather"}) {
+            std::cout << "PASS: " << precision << " HCCL " << operation << std::endl;
+        }
+    }
+}
+
+void CheckHcclPointToPoint(infini_train::Device::DeviceType type) {
+    using infini_train::DataType;
+    using infini_train::Device;
+    using infini_train::Tensor;
+    using infini_train::core::DeviceGuard;
+    using infini_train::nn::parallel::P2POpType;
+    using infini_train::nn::parallel::ProcessGroupFactory;
+    using infini_train::nn::parallel::Work;
+    namespace global = infini_train::nn::parallel::global;
+
+    CHECK_EQ(infini_train::core::GetDeviceGuardImpl(type)->DeviceCount(), 2);
+    global::InitAllEnv(2, 1, false, 1, 1, 1, 1);
+    CHECK_EQ(global::GetWorldSize(), 2);
+    const auto *group = ProcessGroupFactory::Instance(type)->GetDefaultProcessGroup();
+    const std::vector<int64_t> shape{4};
+    const std::array<std::array<float, 4>, 2> values{{{1, -2, 3, -4}, {-5, 6, -7, 8}}};
+    for (const auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+        std::array<std::thread, 2> workers;
+        for (int rank = 0; rank < 2; ++rank) {
+            workers[rank] = std::thread([&, rank]() {
+                const Device device(type, rank);
+                DeviceGuard guard(device);
+                const int peer = 1 - group->GetGroupRank(device.Rank().GlobalRank());
+                auto source = std::make_shared<Tensor>(values[rank].data(), shape, DataType::kFLOAT32, device);
+                if (dtype == DataType::kBFLOAT16) {
+                    source = std::make_shared<Tensor>(source->To(dtype));
+                }
+                auto send = std::make_shared<Tensor>(shape, dtype, device);
+                send->CopyFrom(*source);
+                auto recv = std::make_shared<Tensor>(shape, dtype, device);
+                const auto wait = [](const std::shared_ptr<Work> &work) {
+                    CHECK(work && work->WaitNonBlocking());
+                    CHECK(work->WaitBlocking(std::chrono::seconds(10)) && work->IsSuccess());
+                };
+                const auto check = [&](const char *operation) {
+                    const auto host = recv->To(DataType::kFLOAT32).To(Device());
+                    const auto *actual = static_cast<const float *>(host.DataPtr());
+                    for (size_t i = 0; i < values[peer].size(); ++i) {
+                        CHECK_EQ(actual[i], values[peer][i]) << operation << " rank " << rank << " element " << i;
+                    }
+                };
+
+                // Both ranks queue their send before their receive. GroupEnd must submit the pair together.
+                wait(group->BatchSendRecv({{P2POpType::kSend, send, peer}, {P2POpType::kRecv, recv, peer}}, true));
+                check("BatchSendRecv");
+
+                recv->Fill(0.0f);
+                // The ungrouped operations use matching send/receive order across the two ranks.
+                if (rank == 0) {
+                    wait(group->Send({send}, peer, true));
+                    wait(group->Recv({recv}, peer, true));
+                } else {
+                    wait(group->Recv({recv}, peer, true));
+                    wait(group->Send({send}, peer, true));
+                }
+                check("Send/Recv");
+
+                recv->Fill(0.0f);
+                CHECK(!group->Send({send}, peer, /*async_op=*/false));
+                CHECK(!group->Recv({recv}, peer, /*async_op=*/false));
+                check("standalone Send before Recv");
+
+                recv->Fill(0.0f);
+                // Both ranks queue their receive before their send. GroupEnd drains local receives after sends.
+                wait(group->BatchSendRecv({{P2POpType::kRecv, recv, peer}, {P2POpType::kSend, send, peer}}, true));
+                check("BatchSendRecv Recv before Send");
+
+                recv->Fill(0.0f);
+                // Mixed grouped and standalone calls must share the same single-process transport.
+                if (rank == 0) {
+                    wait(group->Send({send}, peer, true));
+                    wait(group->Recv({recv}, peer, true));
+                } else {
+                    wait(group->BatchSendRecv({{P2POpType::kRecv, recv, peer}, {P2POpType::kSend, send, peer}}, true));
+                }
+                check("mixed standalone Send/Recv and BatchSendRecv");
+
+                recv->Fill(0.0f);
+                if (rank == 0) {
+                    wait(group->BatchSendRecv({{P2POpType::kRecv, recv, peer}, {P2POpType::kSend, send, peer}}, true));
+                } else {
+                    wait(group->Recv({recv}, peer, true));
+                    wait(group->Send({send}, peer, true));
+                }
+                check("mixed BatchSendRecv and standalone Recv/Send");
+
+                if (dtype == DataType::kFLOAT32) {
+                    constexpr int messages = 4;
+                    std::array<std::shared_ptr<Tensor>, messages> sends;
+                    std::array<std::shared_ptr<Tensor>, messages> recvs;
+                    for (int i = 0; i < messages; ++i) {
+                        auto payload = values[rank];
+                        for (auto &value : payload) {
+                            value += 16 * i;
+                        }
+                        sends[i] = std::make_shared<Tensor>(payload.data(), shape, dtype, device);
+                        recvs[i] = std::make_shared<Tensor>(shape, dtype, device);
+                        CHECK(!group->Send({sends[i]}, peer, /*async_op=*/false));
+                    }
+                    for (const auto &output : recvs) {
+                        CHECK(!group->Recv({output}, peer, /*async_op=*/false));
+                    }
+                    for (int i = 0; i < messages; ++i) {
+                        const auto host = recvs[i]->To(Device());
+                        const auto *actual = static_cast<const float *>(host.DataPtr());
+                        for (size_t j = 0; j < values[peer].size(); ++j) {
+                            CHECK_EQ(actual[j], values[peer][j] + 16 * i) << "FIFO rank " << rank << " message " << i;
+                        }
+                    }
+
+                    constexpr int64_t elements = 4 * 1024 * 1024;
+                    const std::vector<int64_t> large_shape{elements};
+                    std::vector<float> expected(elements);
+                    for (int64_t i = 0; i < elements; ++i) {
+                        expected[i] = static_cast<float>(i + 1);
+                    }
+                    auto payload = std::make_shared<Tensor>(large_shape, dtype, device);
+                    if (rank == 0) {
+                        Tensor input(expected.data(), large_shape, dtype, device);
+                        Tensor intermediate(large_shape, dtype, device);
+                        payload->Fill(0.0f);
+                        for (const auto *tensor : {&input, &intermediate, payload.get()}) {
+                            CHECK_EQ(reinterpret_cast<uintptr_t>(tensor->DataPtr()) % 64, 0);
+                        }
+                        // CopyFrom enqueues same-device copies on the compute stream.
+                        intermediate.CopyFrom(input);
+                        payload->CopyFrom(intermediate);
+                        CHECK(!group->Send({payload}, peer, /*async_op=*/false));
+                    } else {
+                        CHECK(!group->Recv({payload}, peer, /*async_op=*/false));
+                        const auto host = payload->To(Device());
+                        const auto *actual = static_cast<const float *>(host.DataPtr());
+                        CHECK(std::equal(expected.begin(), expected.end(), actual)) << "16 MiB P2P payload mismatch";
+                    }
+
+                    const std::vector<int64_t> backing_shape{6};
+                    const std::array<float, 6> padded{0, values[rank][0], values[rank][1], values[rank][2],
+                                                      values[rank][3], 0};
+                    const std::array<float, 6> sentinels{100, 0, 0, 0, 0, 200};
+                    Tensor send_backing(padded.data(), backing_shape, dtype, device);
+                    Tensor recv_backing(sentinels.data(), backing_shape, dtype, device);
+                    auto send_view = std::make_shared<Tensor>(send_backing, sizeof(float), shape);
+                    auto recv_view = std::make_shared<Tensor>(recv_backing, sizeof(float), shape);
+                    CHECK_NE(reinterpret_cast<uintptr_t>(send_view->DataPtr()) % 64, 0);
+                    CHECK_NE(reinterpret_cast<uintptr_t>(recv_view->DataPtr()) % 64, 0);
+                    CHECK(!group->Send({send_view}, peer, /*async_op=*/false));
+                    CHECK(!group->Recv({recv_view}, peer, /*async_op=*/false));
+                    const auto host = recv_backing.To(Device());
+                    const auto *actual = static_cast<const float *>(host.DataPtr());
+                    CHECK_EQ(actual[0], sentinels.front());
+                    CHECK_EQ(actual[5], sentinels.back());
+                    CHECK(std::equal(values[peer].begin(), values[peer].end(), actual + 1))
+                        << "Unaligned P2P payload mismatch on rank " << rank;
+                }
+            });
+        }
+        for (auto &worker : workers) {
+            worker.join();
+        }
+        const auto *precision = dtype == DataType::kFLOAT32 ? "FP32" : "BF16";
+        std::cout << "PASS: " << precision << " bidirectional BatchSendRecv" << std::endl;
+        std::cout << "PASS: " << precision << " bidirectional Send/Recv" << std::endl;
+        std::cout << "PASS: " << precision << " simultaneous standalone Send before Recv" << std::endl;
+        std::cout << "PASS: " << precision << " bidirectional BatchSendRecv with Recv before Send" << std::endl;
+        std::cout << "PASS: " << precision << " mixed grouped and standalone P2P" << std::endl;
+    }
+    std::cout << "PASS: four standalone messages received in FIFO order" << std::endl;
+    std::cout << "PASS: asynchronous 16 MiB standalone P2P producer-to-consumer copy" << std::endl;
+    std::cout << "PASS: unaligned standalone P2P slices preserve payload and adjacent elements" << std::endl;
+}
+
+void CheckHcclMultiProcess(infini_train::Device::DeviceType type) {
+    using infini_train::DataType;
+    using infini_train::Device;
+    using infini_train::Tensor;
+    using infini_train::core::DeviceGuard;
+    using infini_train::nn::parallel::ProcessGroupFactory;
+    using infini_train::nn::parallel::Work;
+    using infini_train::nn::parallel::comm::ReduceOpType;
+    namespace global = infini_train::nn::parallel::global;
+
+    global::InitAllEnv(1, 1, false, 1, 1, 1, 1);
+    CHECK_EQ(global::GetNnodes(), 1);
+    CHECK_EQ(global::GetNprocPerNode(), 2) << "Launch with infini_run --nproc_per_node=2";
+    CHECK_EQ(global::GetWorldSize(), 2);
+    const int rank = global::GetGlobalProcRank();
+    global::thread_global_rank = rank;
+    const Device device(type, global::GetDeviceIndex(0));
+    auto *runtime = infini_train::core::GetDeviceGuardImpl(type);
+    CHECK_EQ(runtime->DeviceCount(), 2) << "Give both ranks the same two visible NPUs";
+    CHECK_EQ(device.index(), rank);
+
+    // Construct the group before the guard to exercise the unbound-device rendezvous path.
+    const auto *group = ProcessGroupFactory::Instance(type)->GetDefaultProcessGroup();
+    CHECK_EQ(group->GetGroupSize(), 2);
+    CHECK_EQ(group->GetGroupRank(device.Rank().GlobalRank()), rank);
+    DeviceGuard guard(device);
+    CHECK_EQ(runtime->GetDevice(), device);
+    std::cout << "PASS: rank " << rank << " initialized ProcessGroup on logical NPU "
+              << static_cast<int>(device.index()) << std::endl;
+
+    const std::vector<int64_t> shape{4};
+    const std::array<std::array<float, 4>, 2> values{{{1, 2, -3, 4}, {5, -1, 7, -2}}};
+    const std::array<float, 4> reduced{6, 1, 4, 2};
+    for (const auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+        auto input = std::make_shared<Tensor>(values[rank].data(), shape, DataType::kFLOAT32, device);
+        if (dtype == DataType::kBFLOAT16) {
+            input = std::make_shared<Tensor>(input->To(dtype));
+        }
+        auto tensor = std::make_shared<Tensor>(shape, dtype, device);
+        const auto check = [&](const std::shared_ptr<Work> &work, const std::array<float, 4> &expected,
+                               const char *operation) {
+            CHECK(work && work->WaitNonBlocking());
+            CHECK(work->WaitBlocking(std::chrono::seconds(10)) && work->IsSuccess());
+            auto host = tensor->To(DataType::kFLOAT32).To(Device());
+            const auto *result = static_cast<const float *>(host.DataPtr());
+            for (size_t i = 0; i < expected.size(); ++i) {
+                CHECK_EQ(result[i], expected[i]) << operation << " on rank " << rank << ", element " << i;
+            }
+            std::cout << "PASS: rank " << rank << " " << (dtype == DataType::kFLOAT32 ? "FP32" : "BF16")
+                      << " " << operation << std::endl;
+        };
+
+        tensor->CopyFrom(*input);
+        check(group->AllReduce(tensor, ReduceOpType::kSum, /*async_op=*/true), reduced, "AllReduce SUM");
+        tensor->CopyFrom(*input);
+        check(group->Broadcast({tensor}, /*root_rank_in_group=*/1, /*async_op=*/true), values[1],
+              "Broadcast from rank 1");
+    }
+}
+
+void CheckTensorAndSequenceParallel(infini_train::Device::DeviceType type) {
+    using infini_train::DataType;
+    using infini_train::Device;
+    using infini_train::Tensor;
+    using infini_train::core::DeviceGuard;
+    using infini_train::nn::LayerNorm;
+    using infini_train::nn::parallel::FinalizeModelGrads;
+    using infini_train::nn::parallel::GatherFromSPRegionFunc;
+    using infini_train::nn::parallel::GatherFromTPRegionFunc;
+    using infini_train::nn::parallel::ProcessGroupFactory;
+    using infini_train::nn::parallel::ReduceScatterToSPRegionFunc;
+    using infini_train::nn::parallel::VocabParallelCrossEntropyLoss;
+    namespace global = infini_train::nn::parallel::global;
+
+    CHECK_EQ(infini_train::core::GetDeviceGuardImpl(type)->DeviceCount(), 2);
+    global::InitAllEnv(2, 2, true, 1, 1, 1, 1);
+    std::array<std::thread, 2> workers;
+    for (size_t rank = 0; rank < workers.size(); ++rank) {
+        workers[rank] = std::thread([=]() {
+            const Device device(type, rank);
+            DeviceGuard guard(device);
+            global::thread_global_rank = static_cast<int>(rank);
+            ProcessGroupFactory::Instance(type)->GetOrCreate(
+                infini_train::nn::parallel::GetTensorParallelProcessGroupName(rank),
+                infini_train::nn::parallel::GetTensorParallelGroupRanks(rank));
+            const auto make = [](std::span<const float> values, const std::vector<int64_t> &dims, Device target) {
+                return std::make_shared<Tensor>(values.data(), dims, DataType::kFLOAT32, target);
+            };
+            const auto check = [rank](Tensor &value, std::span<const float> expected, float tolerance,
+                                       const char *name) {
+                auto host = value.To(Device());
+                CHECK(host.Dtype() == DataType::kFLOAT32);
+                CHECK_EQ(host.NumElements(), expected.size());
+                const auto *data = static_cast<const float *>(host.DataPtr());
+                for (size_t i = 0; i < expected.size(); ++i) {
+                    CHECK_LE(std::abs(data[i] - expected[i]), tolerance)
+                        << name << " rank " << rank << " element " << i;
+                }
+            };
+
+            // The final column is padding. The other columns contain targets owned by both ranks.
+            constexpr size_t local_vocab = 4, padded_vocab = 2 * local_vocab, original_vocab = 7;
+            constexpr size_t rows = 4;
+            const std::array<float, rows * padded_vocab> logits{
+                2, -1, 0, 1, 0, 1, -1, 80, 0, 1, -1, 2, 3, 0, 1, 90,
+                -1, 1, 0, 0, 0, 2, 3, 70, 0, 1, 3, 0, -1, 2, 1, 60};
+            const std::array<int64_t, rows> targets{0, 4, 6, 2};
+            std::array<float, rows * local_vocab> shard{};
+            std::array<float, rows * local_vocab> expected_grad{};
+            double reference_loss = 0.0;
+            for (size_t row = 0; row < rows; ++row) {
+                const float *row_logits = logits.data() + row * padded_vocab;
+                double normalizer = 0.0;
+                for (size_t col = 0; col < original_vocab; ++col) {
+                    normalizer += std::exp(row_logits[col]);
+                }
+                reference_loss += (std::log(normalizer) - row_logits[targets[row]]) / rows;
+                for (size_t col = 0; col < local_vocab; ++col) {
+                    const size_t global_col = rank * local_vocab + col;
+                    shard[row * local_vocab + col] = row_logits[global_col];
+                    if (global_col < original_vocab) {
+                        expected_grad[row * local_vocab + col] =
+                            (std::exp(row_logits[global_col]) / normalizer - (global_col == targets[row])) / rows;
+                    }
+                }
+            }
+            const auto local_logits = make(shard, {2, 2, local_vocab}, device)->RequiresGrad();
+            const auto merged = GatherFromTPRegionFunc(local_logits)[0];
+            CHECK(merged->Dims() == (std::vector<int64_t>{2, 2, padded_vocab}));
+            check(*merged, logits, 0.0f, "TP logits");
+            merged->Backward(make(logits, merged->Dims(), device));
+            check(*local_logits->grad(), shard, 0.0f, "TP gathered gradient shard");
+            local_logits->set_grad(nullptr);
+            auto round_trip = infini_train::nn::function::Concat(local_logits->Split(3, -1), -1);
+            check(*round_trip, shard, 0.0f, "TP split and concat");
+            round_trip->Backward(make(shard, local_logits->Dims(), device));
+            check(*local_logits->grad(), shard, 0.0f, "TP split and concat gradient");
+            local_logits->set_grad(nullptr);
+
+            auto host_labels = std::make_shared<Tensor>(std::vector<int64_t>{2, 2}, DataType::kINT64, Device());
+            std::copy(targets.begin(), targets.end(), static_cast<int64_t *>(host_labels->DataPtr()));
+            auto labels = std::make_shared<Tensor>(host_labels->To(device));
+            VocabParallelCrossEntropyLoss loss_fn(original_vocab);
+            auto loss = loss_fn({local_logits, labels})[0];
+            const std::array<float, 1> expected_loss{static_cast<float>(reference_loss)};
+            check(*loss, expected_loss, 2e-6f, "vocabulary-parallel loss");
+            loss->Backward();
+            check(*local_logits->grad(), expected_grad, 2e-6f, "vocabulary-parallel gradient");
+
+            // Use two batches to distinguish the sequence axis from rank-major flattening.
+            const std::vector<int64_t> full_shape{2, 4, 4};
+            std::array<float, 32> local_values, sum, upstream;
+            std::array<float, 32> sum_grad;
+            std::array<float, 16> sequence_shard, full_dy_shard;
+            for (size_t i = 0; i < sum.size(); ++i) {
+                local_values[i] = static_cast<float>(i + rank * 10);
+                sum[i] = static_cast<float>(2 * i + 10);
+                upstream[i] = static_cast<float>(i + 1);
+                sum_grad[i] = 2.0f * upstream[i];
+            }
+            for (size_t batch = 0; batch < 2; ++batch) {
+                const size_t offset = batch * 16 + rank * 8;
+                std::copy_n(sum.begin() + offset, 8, sequence_shard.begin() + batch * 8);
+                std::copy_n(upstream.begin() + offset, 8, full_dy_shard.begin() + batch * 8);
+            }
+            auto input = make(local_values, full_shape, device)->RequiresGrad();
+            auto scattered = ReduceScatterToSPRegionFunc(input)[0];
+            CHECK(scattered->Dims() == (std::vector<int64_t>{2, 2, 4}));
+            check(*scattered, sequence_shard, 0.0f, "SP sequence shard");
+            auto gathered = GatherFromSPRegionFunc(scattered)[0];
+            check(*gathered, sum, 0.0f, "SP gather");
+            gathered->Backward(make(upstream, full_shape, device));
+            check(*input->grad(), sum_grad, 0.0f, "SP backward");
+
+            auto norm = std::make_shared<LayerNorm>(std::vector<int64_t>{4}, 1e-5f, device);
+            auto norm_ref = std::make_shared<LayerNorm>(std::vector<int64_t>{4});
+            auto y = (*norm)({make(sequence_shard, scattered->Dims(), device)})[0];
+            auto reference = (*norm_ref)({make(sum, full_shape, Device())})[0];
+            y->Backward(make(full_dy_shard, scattered->Dims(), device));
+            reference->Backward(make(upstream, full_shape, Device()));
+            FinalizeModelGrads({norm});
+            const auto reference_state = norm_ref->StateDict();
+            for (const auto &[name, param] : norm->NamedParameters()) {
+                const auto cpu_grad = reference_state.at(name)->grad();
+                check(*param->grad(), std::span(static_cast<const float *>(cpu_grad->DataPtr()), 4), 1e-4f,
+                      "SP LayerNorm gradient");
+            }
+        });
+    }
+    for (auto &worker : workers) {
+        worker.join();
+    }
+    std::cout << "PASS: TP reconstructs logits and splits their gradient by vocabulary rank" << std::endl;
+    std::cout << "PASS: TP vocabulary loss and per-rank gradient exclude padding" << std::endl;
+    std::cout << "PASS: SP splits the sequence axis and restores it in forward and backward" << std::endl;
+    std::cout << "PASS: SP replicated LayerNorm weight and bias gradients match the full-sequence CPU reference"
+              << std::endl;
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    using infini_train::DataType;
+    using infini_train::Device;
+    using infini_train::Tensor;
+    using infini_train::core::Event;
+    using infini_train::core::EventFlag;
+    using infini_train::core::MemcpyKind;
+    using infini_train::core::RuntimeStatus;
+    using infini_train::core::Stream;
+    using infini_train::nn::Embedding;
+    using infini_train::nn::LayerNorm;
+    using infini_train::nn::Linear;
+
+    infini_train::ascend::RegisterBackend();
+    auto type = Device::ParseType("ascend");
+    CHECK(type == Device::DeviceType::kPrivateUse1);
+    std::cout << "PASS: ascend registered as PrivateUse1" << std::endl;
+
+    if (argc == 2 && std::string_view(argv[1]) == "--ccl") {
+        CheckHcclCollectives(*type);
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--ccl-multiprocess") {
+        CheckHcclMultiProcess(*type);
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--p2p") {
+        CheckHcclPointToPoint(*type);
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--tp") {
+        CheckTensorAndSequenceParallel(*type);
+        return 0;
+    }
+    CHECK_EQ(argc, 1) << "Usage: ascend_smoke [--ccl|--ccl-multiprocess|--p2p|--tp]";
+
+    auto *impl = infini_train::core::GetDeviceGuardImpl(*type);
+    CHECK_EQ(impl->DeviceCount(), 1) << "Set ASCEND_RT_VISIBLE_DEVICES to one idle physical NPU";
+    const Device device(*type, 0);
+    const std::vector<int64_t> dims{2, 2};
+    const std::array<float, 4> values{-3.0f, 1.5f, 4.0f, -2.0f};
+    const std::array<float, 4> zeros{};
+    auto tensor = std::make_shared<Tensor>(values.data(), dims, DataType::kFLOAT32, device);
+    CHECK(tensor->GetDevice() == device);
+    CHECK(impl->GetDevice() == device);
+    CHECK(tensor->DataPtr() != nullptr);
+
+    auto host = tensor->To(Device());
+    for (size_t i = 0; i < values.size(); ++i) { CHECK_EQ(static_cast<const float *>(host.DataPtr())[i], values[i]); }
+    std::cout << "PASS: FP32 Tensor allocation and H2D/D2H round trip" << std::endl;
+
+    const auto check_copy = [](Tensor &dst, const auto &expected) {
+        CHECK_EQ(dst.NumElements(), expected.size());
+        const auto readback = dst.To(Device());
+        const auto *data = static_cast<const float *>(readback.DataPtr());
+        for (size_t i = 0; i < expected.size(); ++i) { CHECK_EQ(data[i], expected[i]); }
+    };
+    const auto check_gradient = [&](const Tensor &operand, const auto &expected_values) {
+        auto grad = operand.grad();
+        CHECK(grad != nullptr);
+        CHECK(grad->Dims() == operand.Dims());
+        CHECK(grad->Dtype() == operand.Dtype());
+        CHECK(grad->GetDevice() == operand.GetDevice());
+        check_copy(*grad, expected_values);
+    };
+    const auto submit_copy = [&](Tensor &dst, const Tensor &src, Stream *stream) {
+        // Require the alignment needed for ACL to enqueue this D2D copy.
+        CHECK_EQ(reinterpret_cast<uintptr_t>(src.DataPtr()) % 64, 0);
+        CHECK_EQ(reinterpret_cast<uintptr_t>(dst.DataPtr()) % 64, 0);
+        impl->MemcpyAsync(dst.DataPtr(), src.DataPtr(), dst.SizeInBytes(), MemcpyKind::kD2D, stream);
+    };
+
+    {
+        // Seed a separate device buffer with different data before the D2D copy.
+        Tensor copied(zeros.data(), dims, DataType::kFLOAT32, device);
+        CHECK_NE(copied.DataPtr(), tensor->DataPtr());
+        copied.CopyFrom(*tensor);
+        check_copy(copied, values);
+    }
+    std::cout << "PASS: same-device D2D Tensor::CopyFrom and destination buffer release" << std::endl;
+
+    {
+        Tensor empty({0, 2}, DataType::kFLOAT32, device);
+        CHECK_EQ(empty.SizeInBytes(), 0u);
+        CHECK_EQ(empty.DataPtr(), nullptr);
+    }
+    std::cout << "PASS: zero-byte Tensor allocation and release" << std::endl;
+
+    {
+        Tensor copied(zeros.data(), dims, DataType::kFLOAT32, device);
+        std::unique_ptr<Stream> stream(impl->CreateStream(device));
+        const size_t size = copied.SizeInBytes();
+        void *workspace = nullptr;
+        impl->MallocAsync(&workspace, size, stream.get());
+        CHECK_NE(workspace, nullptr);
+
+        // Aligned copies use the queued D2D path.
+        CHECK_EQ(reinterpret_cast<uintptr_t>(tensor->DataPtr()) % 64, 0);
+        CHECK_EQ(reinterpret_cast<uintptr_t>(workspace) % 64, 0);
+        CHECK_EQ(reinterpret_cast<uintptr_t>(copied.DataPtr()) % 64, 0);
+        impl->MemcpyAsync(workspace, tensor->DataPtr(), size, MemcpyKind::kD2D, stream.get());
+        impl->MemcpyAsync(copied.DataPtr(), workspace, size, MemcpyKind::kD2D, stream.get());
+        Event *done = nullptr;
+        impl->EventCreateWithFlags(&done, EventFlag::kDisableTiming);
+        std::unique_ptr<Event> done_owner(done);
+        impl->EventRecord(done, stream.get());
+        // FreeAsync records completion on the explicit Stream and returns the
+        // block to the memory pool without blocking the host.
+        impl->FreeAsync(workspace, stream.get());
+        const auto free_status = impl->EventQuery(done);
+        CHECK(free_status == RuntimeStatus::kSuccess || free_status == RuntimeStatus::kNotReady);
+        impl->SynchronizeStream(stream.get());
+        CHECK(impl->EventQuery(done) == RuntimeStatus::kSuccess);
+        check_copy(copied, values);
+    }
+    std::cout << "PASS: device allocation and release after queued D2D on an explicit Stream" << std::endl;
+
+    {
+        constexpr size_t kBytesPerMB = 1024 * 1024;
+        constexpr int64_t kFloatsPerMB = kBytesPerMB / sizeof(float);
+        const auto check_peak = [&](size_t expected_used_mb) {
+            const auto [used_mb, reserved_mb] = impl->GetMemPoolPeakMB(device);
+            CHECK_EQ(used_mb, expected_used_mb);
+            CHECK_GE(reserved_mb, expected_used_mb);
+        };
+
+        {
+            Tensor resident({2 * kFloatsPerMB}, DataType::kFLOAT32, device);
+            impl->ResetMemPoolHighWatermarks(device);
+            check_peak(2);
+
+            // Direct allocation follows the same entry point used by ACLNN workspaces.
+            void *workspace = nullptr;
+            impl->Malloc(&workspace, 3 * kBytesPerMB);
+            check_peak(5);
+            impl->Free(workspace);
+            check_peak(5);
+
+            // Reset keeps the resident Tensor in the new interval's baseline.
+            impl->ResetMemPoolHighWatermarks(device);
+            check_peak(2);
+        }
+        impl->ResetMemPoolHighWatermarks(device);
+        check_peak(0);
+        std::cout << "PASS: per-device used peak grows from 2 to 5 MiB, survives pooled free, and resets"
+                  << std::endl;
+
+        // Hold the exact 3 MiB match from the peak test so the next 3 MiB request tests bounded reuse.
+        void *previous = nullptr;
+        impl->Malloc(&previous, 3 * kBytesPerMB);
+        void *large = nullptr;
+        impl->Malloc(&large, 4 * kBytesPerMB);
+        impl->Free(large);
+        impl->ResetMemPoolHighWatermarks(device);
+
+        void *small = nullptr;
+        impl->Malloc(&small, 4096);
+        CHECK_NE(small, large);
+        CHECK_LT(impl->GetMemPoolPeakMB(device).first, 4u);
+        void *medium = nullptr;
+        impl->Malloc(&medium, 3 * kBytesPerMB);
+        CHECK_EQ(medium, large);
+        impl->Free(small);
+        impl->Free(medium);
+        impl->Free(previous);
+        impl->ResetMemPoolHighWatermarks(device);
+        check_peak(0);
+        std::cout << "PASS: a cached 4 MiB block skips 4 KiB and serves 3 MiB" << std::endl;
+    }
+
+    {
+        Tensor copied(zeros.data(), dims, DataType::kFLOAT32, device);
+        auto *stream = impl->CreateStream(device);
+        CHECK_NE(stream, impl->GetStream(device));
+        submit_copy(copied, *tensor, stream);
+        impl->SynchronizeStream(stream);
+        check_copy(copied, values);
+        impl->DestroyStream(stream);
+        std::cout << "PASS: explicit Stream creation, queued D2D, synchronization, and destruction" << std::endl;
+
+        int least_priority;
+        int greatest_priority;
+        impl->GetStreamPriorityRange(&least_priority, &greatest_priority);
+        for (int priority : {least_priority, greatest_priority}) {
+            Tensor priority_copy(zeros.data(), dims, DataType::kFLOAT32, device);
+            // ProcessGroup owns its communication streams through Stream's virtual destructor.
+            std::unique_ptr<Stream> priority_stream(impl->CreateStreamWithPriority(device, priority));
+            CHECK_NE(priority_stream.get(), impl->GetStream(device));
+            submit_copy(priority_copy, *tensor, priority_stream.get());
+            std::thread owner([stream = std::move(priority_stream)]() mutable { stream.reset(); });
+            owner.join();
+            check_copy(priority_copy, values);
+        }
+        std::cout << "PASS: priority Streams and cross-thread destruction (least=" << least_priority
+                  << ", greatest=" << greatest_priority << ")" << std::endl;
+    }
+
+    {
+        Tensor zero_tensor(zeros.data(), dims, DataType::kFLOAT32, device);
+        Tensor intermediate(zeros.data(), dims, DataType::kFLOAT32, device);
+        Tensor output(zeros.data(), dims, DataType::kFLOAT32, device);
+        std::unique_ptr<Stream> producer(impl->CreateStream(device));
+        std::unique_ptr<Stream> consumer(impl->CreateStream(device));
+
+        Event *ready = nullptr;
+        impl->EventCreateWithFlags(&ready, EventFlag::kDisableTiming);
+        CHECK(impl->EventQuery(ready) == RuntimeStatus::kSuccess);
+        const auto submit_handoff = [&](const Tensor &input) {
+            submit_copy(intermediate, input, producer.get());
+            impl->EventRecord(ready, producer.get());
+            impl->StreamWaitEvent(consumer.get(), ready, 0);
+            submit_copy(output, intermediate, consumer.get());
+        };
+
+        submit_handoff(*tensor);
+        const auto status = impl->EventQuery(ready);
+        CHECK(status == RuntimeStatus::kSuccess || status == RuntimeStatus::kNotReady);
+        // The Event orders the producer copy before the consumer copy.
+        impl->SynchronizeStream(consumer.get());
+        CHECK(impl->EventQuery(ready) == RuntimeStatus::kSuccess);
+        check_copy(output, values);
+
+        // Re-record the same Event with different data and release it after enqueueing the wait.
+        submit_handoff(zero_tensor);
+        impl->EventDestroy(ready);
+        impl->SynchronizeStream(consumer.get());
+        check_copy(output, zeros);
+        std::cout << "PASS: Event query, re-record, queued D2D handoff, and destruction after enqueue" << std::endl;
+
+        Event *start = nullptr;
+        Event *stop = nullptr;
+        impl->EventCreate(&start);
+        impl->EventCreateWithFlags(&stop, EventFlag::kBlockingSync);
+        std::unique_ptr<Event> start_owner(start);
+        std::unique_ptr<Event> stop_owner(stop);
+        impl->EventRecord(start, producer.get());
+        submit_copy(intermediate, *tensor, producer.get());
+        impl->EventRecord(stop, producer.get());
+        CHECK(impl->EventSynchronize(stop) == RuntimeStatus::kSuccess);
+        const float elapsed_ms = impl->EventElapsedTime(start, stop);
+        CHECK(std::isfinite(elapsed_ms));
+        CHECK_GE(elapsed_ms, 0.0f);
+        check_copy(intermediate, values);
+        std::cout << "PASS: Event host synchronization and timing (" << elapsed_ms << " ms)" << std::endl;
+
+        Event *ipc = nullptr;
+        impl->EventCreateWithFlags(&ipc, EventFlag::kInterprocess);
+        impl->EventRecord(ipc, producer.get());
+        CHECK(impl->EventSynchronize(ipc) == RuntimeStatus::kSuccess);
+        impl->EventDestroy(ipc);
+        std::cout << "PASS: IPC Event creation, record, host synchronization, and destruction" << std::endl;
+    }
+
+    {
+        // An offset view exercises the synchronous fallback for unaligned D2D.
+        Tensor view(*tensor, sizeof(float), {3});
+        Tensor copied({3}, DataType::kFLOAT32, device);
+        copied.CopyFrom(view);
+        const auto readback = copied.To(Device());
+        const auto *data = static_cast<const float *>(readback.DataPtr());
+        for (size_t i = 0; i < 3; ++i) { CHECK_EQ(data[i], values[i + 1]); }
+    }
+    std::cout << "PASS: D2D copy from an unaligned Tensor view" << std::endl;
+
+    {
+        const std::vector<int64_t> lhs_dims{2, 3};
+        const std::vector<int64_t> rhs_dims{3, 4};
+        const std::vector<int64_t> output_dims{2, 4};
+        const std::array<float, 6> lhs_values{1, 2, 3, -1, 0, 2};
+        const std::array<float, 12> rhs_values{1, 2, 0, -1, 0, -1, 2, 1, 3, 1, 1, 0};
+        const std::array<float, 8> expected{10, 3, 7, 1, 5, 0, 2, 1};
+        auto lhs = std::make_shared<Tensor>(lhs_values.data(), lhs_dims, DataType::kFLOAT32, device);
+        auto rhs = std::make_shared<Tensor>(rhs_values.data(), rhs_dims, DataType::kFLOAT32, device);
+
+        auto output = lhs->Matmul(rhs);
+        CHECK(output->Dims() == output_dims);
+        CHECK(output->Dtype() == DataType::kFLOAT32);
+        CHECK(output->GetDevice() == device);
+        check_copy(*output, expected);
+        std::cout << "PASS: FP32 Tensor::Matmul [2,3] x [3,4] via ACLNN" << std::endl;
+
+        // This increment is exactly representable in FP32 and rounds away in FP16 or HF32.
+        constexpr float increment = 1.0f / 32768.0f;
+        const std::array<float, 7> padded_values{-99, 1 + increment, 2, 3, -1, 0, 2};
+        const std::array<float, 8> view_expected{10 + increment, 3 + 2 * increment, 7, 1 - increment, 5, 0, 2, 1};
+        Tensor padded(padded_values.data(), {7}, DataType::kFLOAT32, device);
+        auto offset_lhs = std::make_shared<Tensor>(padded, sizeof(float), lhs_dims);
+        check_copy(*offset_lhs->Matmul(rhs), view_expected);
+        std::cout << "PASS: FP32 Matmul from an offset Tensor view preserves low input bits" << std::endl;
+
+        auto no_rows = std::make_shared<Tensor>(std::vector<int64_t>{0, 3}, DataType::kFLOAT32, device);
+        auto empty_output = no_rows->Matmul(rhs);
+        CHECK(empty_output->Dims() == std::vector<int64_t>({0, 4}));
+        CHECK_EQ(empty_output->NumElements(), 0u);
+        auto no_cols_lhs = std::make_shared<Tensor>(std::vector<int64_t>{2, 0}, DataType::kFLOAT32, device);
+        auto no_rows_rhs = std::make_shared<Tensor>(std::vector<int64_t>{0, 4}, DataType::kFLOAT32, device);
+        auto zero_output = no_cols_lhs->Matmul(no_rows_rhs);
+        CHECK(zero_output->Dims() == output_dims);
+        check_copy(*zero_output, std::array<float, 8>{});
+        std::cout << "PASS: FP32 Matmul with empty output and zero contraction dimension" << std::endl;
+
+        const std::array<float, 8> grad_values{1, -2, 0, 3, -1, 4, 2, -2};
+        const std::array<float, 6> expected_lhs_grad{-6, 5, 1, 9, -2, 3};
+        const std::array<float, 12> expected_rhs_grad{2, -6, -2, 5, 2, -4, 0, 6, 1, 2, 4, 5};
+        auto grad_output = std::make_shared<Tensor>(grad_values.data(), output_dims, DataType::kFLOAT32, device);
+        for (const auto &[need_lhs, need_rhs] :
+             {std::pair{true, true}, std::pair{true, false}, std::pair{false, true}}) {
+            auto a = std::make_shared<Tensor>(lhs_values.data(), lhs_dims, DataType::kFLOAT32, device);
+            auto b = std::make_shared<Tensor>(rhs_values.data(), rhs_dims, DataType::kFLOAT32, device);
+            a->set_requires_grad(need_lhs);
+            b->set_requires_grad(need_rhs);
+            a->Matmul(b)->Backward(grad_output);
+            CHECK_EQ(a->grad() != nullptr, need_lhs);
+            CHECK_EQ(b->grad() != nullptr, need_rhs);
+            if (need_lhs) {
+                check_gradient(*a, expected_lhs_grad);
+            }
+            if (need_rhs) {
+                check_gradient(*b, expected_rhs_grad);
+            }
+        }
+        std::cout << "PASS: FP32 Matmul backward computes both and individual input gradients" << std::endl;
+
+        no_rows->RequiresGrad();
+        rhs->RequiresGrad();
+        auto empty_grad_output = std::make_shared<Tensor>(empty_output->Dims(), DataType::kFLOAT32, device);
+        no_rows->Matmul(rhs)->Backward(empty_grad_output);
+        check_gradient(*no_rows, std::array<float, 0>{});
+        check_gradient(*rhs, std::array<float, 12>{});
+        std::cout << "PASS: FP32 Matmul backward with empty and zero gradients" << std::endl;
+
+        const auto append_scaled = [](std::vector<float> &batch, const auto &matrix, float scale) {
+            for (float value : matrix) { batch.push_back(value * scale); }
+        };
+        const auto check_batched_matmul = [&](const std::vector<int64_t> &batch_dims, int batch_count) {
+            const auto with_batch_dims = [&](const std::vector<int64_t> &matrix_dims) {
+                auto dims = batch_dims;
+                dims.insert(dims.end(), matrix_dims.begin(), matrix_dims.end());
+                return dims;
+            };
+            std::vector<float> batch_lhs, batch_rhs, batch_grad_output;
+            std::vector<float> expected_output, expected_grad_lhs, expected_grad_rhs;
+            for (int batch = 0; batch < batch_count; ++batch) {
+                // Independent scales make mixing up batch offsets visible in all three results.
+                const float lhs_scale = static_cast<float>(batch + 1) + increment;
+                const float rhs_scale = static_cast<float>(batch + 2);
+                const float grad_scale = static_cast<float>(batch + 3);
+                append_scaled(batch_lhs, lhs_values, lhs_scale);
+                append_scaled(batch_rhs, rhs_values, rhs_scale);
+                append_scaled(batch_grad_output, grad_values, grad_scale);
+                append_scaled(expected_output, expected, lhs_scale * rhs_scale);
+                append_scaled(expected_grad_lhs, expected_lhs_grad, grad_scale * rhs_scale);
+                append_scaled(expected_grad_rhs, expected_rhs_grad, lhs_scale * grad_scale);
+            }
+            const auto batched_output_dims = with_batch_dims(output_dims);
+            auto a = std::make_shared<Tensor>(batch_lhs.data(), with_batch_dims(lhs_dims), DataType::kFLOAT32, device);
+            auto b = std::make_shared<Tensor>(batch_rhs.data(), with_batch_dims(rhs_dims), DataType::kFLOAT32, device);
+            auto dy
+                = std::make_shared<Tensor>(batch_grad_output.data(), batched_output_dims, DataType::kFLOAT32, device);
+            a->RequiresGrad();
+            b->RequiresGrad();
+            auto y = a->Matmul(b);
+            CHECK(y->Dims() == batched_output_dims);
+            CHECK(y->Dtype() == DataType::kFLOAT32);
+            CHECK(y->GetDevice() == device);
+            check_copy(*y, expected_output);
+            y->Backward(dy);
+            check_gradient(*a, expected_grad_lhs);
+            check_gradient(*b, expected_grad_rhs);
+        };
+        check_batched_matmul({2}, 2);
+        check_batched_matmul({2, 2}, 4);
+        std::cout << "PASS: 3D and 4D FP32 Matmul forward and backward across distinct batches" << std::endl;
+        check_batched_matmul({1}, 1);
+        check_batched_matmul({0}, 0);
+        std::cout << "PASS: FP32 Matmul forward and backward with singleton and empty batch dimensions" << std::endl;
+    }
+
+    {
+        const std::vector<int64_t> input_dims{2, 2, 3};
+        const std::vector<int64_t> output_dims{2, 2, 2};
+        const std::array<float, 12> input_values{1, 2, -1, -1, 0, 3, 2, 1, 0, 0, -2, 1};
+        const std::array<float, 6> weight_values{2, -1, 1, -1, 3, 2};
+        const std::array<float, 2> bias_values{3, -2};
+        const std::array<float, 8> expected_no_bias{-1, 3, 1, 7, 3, 1, 3, -4};
+        const std::array<float, 8> expected_with_bias{2, 1, 4, 5, 6, -1, 6, -6};
+        auto input_no_bias
+            = std::make_shared<Tensor>(input_values.data(), input_dims, DataType::kFLOAT32, device)->RequiresGrad();
+        auto input_with_bias
+            = std::make_shared<Tensor>(input_values.data(), input_dims, DataType::kFLOAT32, device)->RequiresGrad();
+        const Tensor weight(weight_values.data(), {2, 3}, DataType::kFLOAT32, Device());
+        const Tensor bias(bias_values.data(), {2}, DataType::kFLOAT32, Device());
+        const auto check_forward = [&](Linear &layer, const std::shared_ptr<Tensor> &input, const auto &expected) {
+            layer.parameter(Linear::kParamWeightName)->CopyFrom(weight);
+            auto output = layer({input}).at(0);
+            CHECK(output->Dims() == output_dims);
+            CHECK(output->Dtype() == DataType::kFLOAT32);
+            CHECK(output->GetDevice() == device);
+            check_copy(*output, expected);
+            return output;
+        };
+        Linear no_bias(3, 2, false, device);
+        auto no_bias_output = check_forward(no_bias, input_no_bias, expected_no_bias);
+        std::cout << "PASS: FP32 Linear forward without bias preserves leading dimensions" << std::endl;
+        Linear with_bias(3, 2, true, device);
+        with_bias.parameter(Linear::kParamBiasName)->CopyFrom(bias);
+        auto with_bias_output = check_forward(with_bias, input_with_bias, expected_with_bias);
+        std::cout << "PASS: FP32 Linear forward broadcasts bias over all rows" << std::endl;
+
+        const std::array<float, 8> grad_values{1, 2, -2, 1, 3, -1, 1, -3};
+        const std::array<float, 12> expected_input_grad{0, 5, 5, -5, 5, 0, 7, -6, 1, 5, -10, -5};
+        const std::array<float, 6> expected_weight_grad{9, 3, -6, -1, 9, -2};
+        const std::array<float, 2> expected_bias_grad{3, -1};
+        auto grad_output = std::make_shared<Tensor>(grad_values.data(), output_dims, DataType::kFLOAT32, device);
+        no_bias_output->Backward(grad_output);
+        check_gradient(*input_no_bias, expected_input_grad);
+        check_gradient(*no_bias.parameter(Linear::kParamWeightName), expected_weight_grad);
+        with_bias_output->Backward(grad_output);
+        check_gradient(*input_with_bias, expected_input_grad);
+        check_gradient(*with_bias.parameter(Linear::kParamWeightName), expected_weight_grad);
+        check_gradient(*with_bias.parameter(Linear::kParamBiasName), expected_bias_grad);
+        std::cout << "PASS: FP32 Linear backward computes input, weight and bias gradients" << std::endl;
+
+        Linear empty_batch(3, 2, true, device);
+        auto empty_input
+            = std::make_shared<Tensor>(std::vector<int64_t>{0, 3}, DataType::kFLOAT32, device)->RequiresGrad();
+        auto empty_output = empty_batch({empty_input}).at(0);
+        CHECK(empty_output->Dims() == std::vector<int64_t>({0, 2}));
+        auto empty_grad = std::make_shared<Tensor>(empty_output->Dims(), DataType::kFLOAT32, device);
+        empty_output->Backward(empty_grad);
+        check_gradient(*empty_input, std::array<float, 0>{});
+        check_gradient(*empty_batch.parameter(Linear::kParamWeightName), std::array<float, 6>{});
+        check_gradient(*empty_batch.parameter(Linear::kParamBiasName), std::array<float, 2>{});
+        std::cout << "PASS: FP32 Linear backward with empty input rows produces empty and zero gradients" << std::endl;
+    }
+
+    {
+        constexpr float a = 1.0f + 1.0f / 128.0f;
+        constexpr float unrounded_a = a + 1.0f / 1024.0f;
+        constexpr float product = a * a;
+        const auto round_bf16 = [](float value) { return static_cast<float>(infini_train::BF16(value)); };
+        const auto check_bf16_output = [&](Tensor &output, const std::vector<int64_t> &dims, const auto &expected) {
+            CHECK(output.Dims() == dims);
+            CHECK(output.Dtype() == DataType::kBFLOAT16);
+            CHECK(output.GetDevice() == device);
+            auto fp32_output = output.To(DataType::kFLOAT32);
+            check_copy(fp32_output, expected);
+        };
+        const auto make_bf16 = [&](const float *values, const std::vector<int64_t> &dims) {
+            auto fp32 = std::make_shared<Tensor>(values, dims, DataType::kFLOAT32, device);
+            return std::make_shared<Tensor>(fp32->To(DataType::kBFLOAT16));
+        };
+
+        const auto check_bf16_matmul = [&](const std::vector<int64_t> &dims, size_t count) {
+            const auto scale = [](std::array<float, 8> values, float factor) {
+                for (float &value : values) { value *= factor; }
+                return values;
+            };
+            // Two non-symmetric batches expose swapped transposes and incorrect batch strides.
+            const auto lhs_values = scale({1, -2, 0.5f, 2, 2, 0.5f, -1, 1}, unrounded_a);
+            const auto rhs_values = scale({1, -1, -0.5f, 2, -1, 2, 1, -0.5f}, unrounded_a);
+            const auto dy_values = scale({1, 2, -1, 0.5f, 2, 1, -1, 0.5f}, a);
+            auto expected_output = scale({2, -5, -0.5f, 3.5f, -1.5f, 3.75f, 2, -2.5f}, product);
+            for (float &value : expected_output) { value = round_bf16(value); }
+            const auto expected_lhs_grad = scale({-1, 3.5f, -1.5f, 1.5f, 0, 1.5f, 2, -1.25f}, product);
+            const auto expected_rhs_grad = scale({0.5f, 2.25f, -4, -3, 5, 1.5f, 0, 1}, product);
+            auto lhs = std::make_shared<Tensor>(lhs_values.data(), dims, DataType::kFLOAT32, device)->RequiresGrad();
+            auto rhs = std::make_shared<Tensor>(rhs_values.data(), dims, DataType::kFLOAT32, device)->RequiresGrad();
+            auto dy = make_bf16(dy_values.data(), dims);
+            std::shared_ptr<Tensor> output;
+            {
+                infini_train::AutocastGuard autocast(device.type());
+                output = lhs->Matmul(rhs);
+            }
+            check_bf16_output(*output, dims, std::span(expected_output).first(count));
+            output->Backward(dy);
+            check_gradient(*lhs, std::span(expected_lhs_grad).first(count));
+            check_gradient(*rhs, std::span(expected_rhs_grad).first(count));
+        };
+        check_bf16_matmul({2, 2}, 4);
+        check_bf16_matmul({2, 2, 2}, 8);
+        std::cout << "PASS: BF16 autocast Matmul uses BF16 outputs and exact FP32 input gradients" << std::endl;
+
+        const std::vector<int64_t> linear_dims{1, 2, 1};
+        const std::array<float, 2> input_values{unrounded_a, 2 * unrounded_a};
+        const float bias_value = -round_bf16(product);
+        const Tensor weight(&unrounded_a, {1, 1}, DataType::kFLOAT32, Device());
+        const Tensor bias(&bias_value, {1}, DataType::kFLOAT32, Device());
+        const std::array<float, 2> dy_values{a, 2 * a};
+        auto dy = make_bf16(dy_values.data(), linear_dims);
+        for (bool with_bias : {false, true}) {
+            Linear layer(1, 1, with_bias, device);
+            layer.parameter(Linear::kParamWeightName)->CopyFrom(weight);
+            if (with_bias) {
+                layer.parameter(Linear::kParamBiasName)->CopyFrom(bias);
+            }
+            auto input = std::make_shared<Tensor>(input_values.data(), linear_dims, DataType::kFLOAT32, device)
+                             ->RequiresGrad();
+            std::shared_ptr<Tensor> output;
+            {
+                infini_train::AutocastGuard autocast(device.type());
+                output = layer({input}).at(0);
+            }
+            // In the biased case, prematurely rounding the first product would give zero.
+            const float offset = with_bias ? bias_value : 0.0f;
+            check_bf16_output(*output, linear_dims,
+                              std::array{round_bf16(product + offset), round_bf16(2 * product + offset)});
+            output->Backward(dy);
+            check_gradient(*input, std::array{product, 2 * product});
+            check_gradient(*layer.parameter(Linear::kParamWeightName), std::array{5 * product});
+            if (with_bias) {
+                check_gradient(*layer.parameter(Linear::kParamBiasName), std::array{3 * a});
+            }
+        }
+        std::cout << "PASS: BF16 autocast Linear rounds after bias and preserves three FP32 gradients" << std::endl;
+
+        const std::vector<int64_t> scalar_matrix_dims{1, 1};
+        auto left = std::make_shared<Tensor>(&a, scalar_matrix_dims, DataType::kFLOAT32, device)->RequiresGrad();
+        auto right = std::make_shared<Tensor>(&a, scalar_matrix_dims, DataType::kFLOAT32, device)->RequiresGrad();
+        auto last_weight = std::make_shared<Tensor>(&a, scalar_matrix_dims, DataType::kFLOAT32, device);
+        Linear layer(1, 1, true, device);
+        layer.parameter(Linear::kParamWeightName)->CopyFrom(weight);
+        layer.parameter(Linear::kParamBiasName)->CopyFrom(bias);
+        std::shared_ptr<Tensor> output;
+        {
+            infini_train::AutocastGuard autocast(device.type());
+            auto first = left->Matmul(right);
+            auto middle = layer({first}).at(0);
+            output = middle->Matmul(last_weight);
+        }
+        CHECK(output->Dtype() == DataType::kBFLOAT16);
+        output->Backward(make_bf16(&a, scalar_matrix_dims));
+        // Each GEMM uses the saved BF16 operand and a matching gradient input.
+        const float dy_for_linear = round_bf16(product);
+        const float dy_for_first_matmul = round_bf16(dy_for_linear * a);
+        check_gradient(*left, std::array{dy_for_first_matmul * a});
+        check_gradient(*right, std::array{dy_for_first_matmul * a});
+        check_gradient(*layer.parameter(Linear::kParamWeightName), std::array{dy_for_linear * round_bf16(product)});
+        check_gradient(*layer.parameter(Linear::kParamBiasName), std::array{product});
+        std::cout << "PASS: BF16 Matmul-Linear-Matmul propagates FP32 intermediate gradients" << std::endl;
+    }
+
+    {
+        const std::array<float, 12> weight_values{1, -2, 3, 5, 7, -11, 13, -17, 19, 23, 29, 31};
+        const Tensor weight(weight_values.data(), {4, 3}, DataType::kFLOAT32, Device());
+        const auto check_lookup = [&](Embedding &layer, const std::shared_ptr<Tensor> &ids, const auto &expected) {
+            layer.parameter(Embedding::kParamWeightName)->CopyFrom(weight);
+            auto output = layer({ids}).at(0);
+            auto expected_dims = ids->Dims();
+            expected_dims.push_back(3);
+            CHECK(output->Dims() == expected_dims);
+            CHECK(output->Dtype() == DataType::kFLOAT32);
+            CHECK(output->GetDevice() == device);
+            check_copy(*output, expected);
+            return output;
+        };
+
+        Embedding token_embedding(4, 3, device);
+        const std::array<int64_t, 3> tokens{2, 1, 2};
+        Tensor host_ids({1, 3}, DataType::kINT64, Device());
+        std::copy(tokens.begin(), tokens.end(), static_cast<int64_t *>(host_ids.DataPtr()));
+        auto token_ids = std::make_shared<Tensor>(host_ids.To(device));
+        const std::array<float, 9> expected_tokens{13, -17, 19, 5, 7, -11, 13, -17, 19};
+        auto token_output = check_lookup(token_embedding, token_ids, expected_tokens);
+        std::cout << "PASS: FP32 Embedding looks up INT64 tokens and preserves their 2D shape" << std::endl;
+
+        const std::array<float, 9> token_dy{1, 2, -3, 4, -5, 6, -7, 8, 9};
+        auto token_grad = std::make_shared<Tensor>(token_dy.data(), token_output->Dims(), DataType::kFLOAT32, device);
+        token_output->Backward(token_grad);
+        const std::array<float, 12> expected_token_dw{0, 0, 0, 4, -5, 6, -6, 10, 6, 0, 0, 0};
+        check_gradient(*token_embedding.parameter(Embedding::kParamWeightName), expected_token_dw);
+        std::cout << "PASS: FP32 Embedding backward sums repeated token gradients and zeroes unused rows" << std::endl;
+
+        for (auto dtype : {DataType::kINT64, DataType::kINT32}) {
+            Embedding position_embedding(4, 3, device);
+            auto positions = infini_train::nn::init::Arange(0, 4, dtype, device);
+            auto output = check_lookup(position_embedding, positions, weight_values);
+            // Every row is used once, including the first and last rows.
+            auto dy = std::make_shared<Tensor>(weight_values.data(), output->Dims(), DataType::kFLOAT32, device);
+            output->Backward(dy);
+            check_gradient(*position_embedding.parameter(Embedding::kParamWeightName), weight_values);
+        }
+        std::cout << "PASS: FP32 Embedding handles 1D INT64 and INT32 position indices" << std::endl;
+
+        Embedding empty_embedding(4, 3, device);
+        auto empty_ids = infini_train::nn::init::Arange(0, 0, DataType::kINT64, device);
+        auto empty_output = check_lookup(empty_embedding, empty_ids, std::array<float, 0>{});
+        auto empty_dy = std::make_shared<Tensor>(empty_output->Dims(), DataType::kFLOAT32, device);
+        empty_output->Backward(empty_dy);
+        check_gradient(*empty_embedding.parameter(Embedding::kParamWeightName), std::array<float, 12>{});
+        std::cout << "PASS: FP32 Embedding returns empty output and zero weight gradient for empty indices"
+                  << std::endl;
+    }
+
+    {
+        const std::array<float, 4> a_values{1, -2, 3, 4};
+        const std::array<float, 4> b_values{3, 2, -5, 1};
+        const std::array<float, 4> dy_values{2, -4, 5, 7};
+        auto a = std::make_shared<Tensor>(a_values.data(), dims, DataType::kFLOAT32, device)->RequiresGrad();
+        auto b = std::make_shared<Tensor>(b_values.data(), dims, DataType::kFLOAT32, device)->RequiresGrad();
+        auto dy = std::make_shared<Tensor>(dy_values.data(), dims, DataType::kFLOAT32, device);
+        auto y = a + b;
+        CHECK(y->Dims() == dims);
+        CHECK(y->Dtype() == DataType::kFLOAT32);
+        CHECK(y->GetDevice() == device);
+        check_copy(*y, std::array<float, 4>{4, 0, -2, 5});
+        y->Backward(dy);
+        check_gradient(*a, dy_values);
+        check_gradient(*b, dy_values);
+        CHECK_NE(a->grad()->DataPtr(), b->grad()->DataPtr());
+        CHECK_NE(a->grad()->DataPtr(), dy->DataPtr());
+        CHECK_NE(b->grad()->DataPtr(), dy->DataPtr());
+        std::cout << "PASS: FP32 same-shape Add forward and independent gradients" << std::endl;
+    }
+
+    {
+        const std::array<float, 8> token_weights{1, 2, 3, 4, 5, 6, 7, 8};
+        const std::array<float, 6> position_weights{10, -10, 20, -20, 30, -30};
+        const std::array<int64_t, 6> tokens{2, 1, 2, 0, 2, 1};
+        const std::vector<int64_t> output_dims{2, 3, 2};
+        Embedding token_embedding(4, 2, device);
+        Embedding position_embedding(3, 2, device);
+        token_embedding.parameter(Embedding::kParamWeightName)
+            ->CopyFrom(Tensor(token_weights.data(), {4, 2}, DataType::kFLOAT32, Device()));
+        position_embedding.parameter(Embedding::kParamWeightName)
+            ->CopyFrom(Tensor(position_weights.data(), {3, 2}, DataType::kFLOAT32, Device()));
+        Tensor host_tokens({2, 3}, DataType::kINT64, Device());
+        std::copy(tokens.begin(), tokens.end(), static_cast<int64_t *>(host_tokens.DataPtr()));
+        auto token_ids = std::make_shared<Tensor>(host_tokens.To(device));
+        auto positions = infini_train::nn::init::Arange(0, 3, DataType::kINT64, device);
+        auto y = token_embedding({token_ids}).at(0) + position_embedding({positions}).at(0);
+        CHECK(y->Dims() == output_dims);
+        CHECK(y->Dtype() == DataType::kFLOAT32);
+        CHECK(y->GetDevice() == device);
+        check_copy(*y, std::array<float, 12>{15, -4, 23, -16, 35, -24, 11, -8, 25, -14, 33, -26});
+        const std::array<float, 12> dy_values{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+        auto dy = std::make_shared<Tensor>(dy_values.data(), output_dims, DataType::kFLOAT32, device);
+        y->Backward(dy);
+        check_gradient(*token_embedding.parameter(Embedding::kParamWeightName),
+                       std::array<float, 8>{7, 8, 14, 16, 15, 18, 0, 0});
+        check_gradient(*position_embedding.parameter(Embedding::kParamWeightName),
+                       std::array<float, 6>{8, 10, 12, 14, 16, 18});
+        std::cout << "PASS: token plus position Embedding reduces position gradients across the batch" << std::endl;
+    }
+
+    {
+        const std::vector<int64_t> a_dims{2, 2, 2};
+        const std::vector<int64_t> b_dims{2, 1};
+        const std::array<float, 8> a_values{1, 2, 3, 4, 5, 6, 7, 8};
+        const std::array<float, 2> b_values{10, -5};
+        const std::array<float, 8> expected{11, 12, -2, -1, 15, 16, 2, 3};
+        auto a_float = std::make_shared<Tensor>(a_values.data(), a_dims, DataType::kFLOAT32, device);
+        auto b_float = std::make_shared<Tensor>(b_values.data(), b_dims, DataType::kFLOAT32, device);
+        auto b = std::make_shared<Tensor>(b_float->To(DataType::kBFLOAT16));
+
+        auto mixed_output = a_float + b;
+        CHECK(mixed_output->Dtype() == DataType::kFLOAT32);
+        CHECK(mixed_output->Dims() == a_dims);
+        check_copy(*mixed_output, expected);
+
+        auto a = std::make_shared<Tensor>(a_float->To(DataType::kBFLOAT16))->RequiresGrad();
+        b->RequiresGrad();
+        auto y = a + b;
+        CHECK(y->Dims() == a_dims);
+        CHECK(y->Dtype() == DataType::kBFLOAT16);
+        auto y_float = y->To(DataType::kFLOAT32);
+        check_copy(y_float, expected);
+        y->Backward(std::make_shared<Tensor>(a_float->To(DataType::kBFLOAT16)));
+        CHECK(a->grad() && a->grad()->Dims() == a_dims && a->grad()->Dtype() == DataType::kBFLOAT16);
+        CHECK(b->grad() && b->grad()->Dims() == b_dims && b->grad()->Dtype() == DataType::kBFLOAT16);
+        auto da_float = a->grad()->To(DataType::kFLOAT32);
+        auto db_float = b->grad()->To(DataType::kFLOAT32);
+        check_copy(da_float, a_values);
+        check_copy(db_float, std::array<float, 2>{14, 22});
+        std::cout << "PASS: BF16 Add reduces two broadcast axes and mixed FP32/BF16 forward promotes to FP32"
+                  << std::endl;
+    }
+
+    {
+        const std::vector<int64_t> empty_dims{0, 2};
+        auto a = std::make_shared<Tensor>(empty_dims, DataType::kFLOAT32, device)->RequiresGrad();
+        auto b = std::make_shared<Tensor>(zeros.data(), std::vector<int64_t>{2}, DataType::kFLOAT32, device)
+                     ->RequiresGrad();
+        auto y = a + b;
+        CHECK(y->Dims() == empty_dims);
+        CHECK_EQ(y->NumElements(), 0u);
+        y->Backward(std::make_shared<Tensor>(empty_dims, DataType::kFLOAT32, device));
+        check_gradient(*a, std::array<float, 0>{});
+        check_gradient(*b, std::array<float, 2>{});
+        std::cout << "PASS: FP32 Add returns a zero reduction for an empty broadcast axis" << std::endl;
+    }
+
+    {
+        // The LayerNorm module reads the sequence-parallel setting during construction.
+        infini_train::nn::parallel::global::InitAllEnv(
+            /*nthread_per_process=*/1, /*tensor_parallel_size=*/1, /*sequence_parallel_enabled=*/false,
+            /*pipeline_parallel_size=*/1, /*virtual_pipeline_parallel=*/1, /*expert_parallel_size=*/1,
+            /*expert_tensor_parallel_size=*/1);
+        constexpr float eps = 0.25f;
+        const std::vector<int64_t> input_dims{2, 2, 3};
+        const std::vector<int64_t> stats_dims{2, 2};
+        const std::array<float, 12> input_values{1, -2, 3, 2, 2, 2, -4, 0, -2, 1, 2, 3};
+        const std::array<float, 5> weight_values{1.00390625f, -2, 0.5f, 9, 8};
+        const std::array<float, 4> bias_values{0.501953125f, -0.25f, 0.125f, -9};
+        constexpr float linear_scale = 1.0f + 1.0f / 128.0f;
+        const std::array<float, 12> grad_values{linear_scale, -4, 2, 2, 3, -1, -2, 1, 3, 1, -1, 4};
+        const auto make_tensor = [](const auto &values, const std::vector<int64_t> &shape, DataType dtype, Device dev) {
+            auto fp32 = std::make_shared<Tensor>(values.data(), shape, DataType::kFLOAT32, dev);
+            return dtype == DataType::kFLOAT32 ? fp32 : std::make_shared<Tensor>(fp32->To(dtype));
+        };
+        const auto check_against_cpu = [device](Tensor &actual, Tensor &reference, DataType dtype) {
+            CHECK(actual.Dims() == reference.Dims());
+            CHECK(actual.GetDevice() == device);
+            CHECK(actual.Dtype() == dtype);
+            auto actual_fp32 = actual.To(DataType::kFLOAT32).To(Device());
+            auto rounded_reference = std::make_shared<Tensor>(reference.To(dtype));
+            auto reference_fp32 = rounded_reference->To(DataType::kFLOAT32);
+            const auto *data = static_cast<const float *>(actual_fp32.DataPtr());
+            const auto *want = static_cast<const float *>(reference_fp32.DataPtr());
+            for (size_t i = 0; i < actual.NumElements(); ++i) {
+                CHECK_LE(std::abs(data[i] - want[i]), 1e-5f) << "LayerNorm element " << i << " expected " << want[i];
+            }
+        };
+
+        for (const auto dtype : {DataType::kFLOAT32, DataType::kFLOAT16, DataType::kBFLOAT16}) {
+            const bool mixed = dtype == DataType::kBFLOAT16;
+            const auto affine_dtype = mixed ? DataType::kFLOAT32 : dtype;
+            // Oversized affine tensors exercise the MACA prefix and zero-tail behavior.
+            const std::vector<int64_t> weight_dims{mixed ? 3 : 5};
+            const std::vector<int64_t> bias_dims{mixed ? 3 : 4};
+            auto cpu_input = make_tensor(input_values, input_dims, DataType::kFLOAT32, Device())->RequiresGrad();
+            auto cpu_weight = make_tensor(weight_values, weight_dims, DataType::kFLOAT32, Device())->RequiresGrad();
+            auto cpu_bias = make_tensor(bias_values, bias_dims, DataType::kFLOAT32, Device())->RequiresGrad();
+            auto reference
+                = std::make_shared<infini_train::autograd::LayerNorm>(eps)->Apply({cpu_input, cpu_weight, cpu_bias});
+
+            auto input = make_tensor(input_values, input_dims, dtype, device)->RequiresGrad();
+            auto seed = make_tensor(grad_values, input_dims, dtype, device);
+            auto ref_grad_values = grad_values;
+            std::shared_ptr<Tensor> weight, bias;
+            if (mixed) {
+                LayerNorm layer({3}, eps, device);
+                weight = layer.parameter(LayerNorm::kParamWeightName);
+                bias = layer.parameter(LayerNorm::kParamBiasName);
+                weight->CopyFrom(*cpu_weight);
+                bias->CopyFrom(*cpu_bias);
+                Linear downstream(3, 3, false, device);
+                const std::array<float, 9> diagonal{linear_scale, 0, 0, 0, linear_scale, 0, 0, 0, linear_scale};
+                downstream.parameter(Linear::kParamWeightName)
+                    ->CopyFrom(Tensor(diagonal.data(), {3, 3}, DataType::kFLOAT32, Device()));
+                infini_train::AutocastGuard autocast(device.type(), dtype);
+                auto output = layer({input}).at(0);
+                check_against_cpu(*output, *reference[0], dtype);
+                // Autocast Linear sends an FP32 product back to the BF16 LayerNorm output.
+                downstream({output}).at(0)->Backward(seed);
+                for (auto &value : ref_grad_values) {
+                    value *= linear_scale;
+                }
+            } else {
+                weight = make_tensor(weight_values, weight_dims, dtype, device)->RequiresGrad();
+                bias = make_tensor(bias_values, bias_dims, dtype, device)->RequiresGrad();
+                auto outputs = std::make_shared<infini_train::autograd::LayerNorm>(eps)->Apply({input, weight, bias});
+                check_against_cpu(*outputs[0], *reference[0], dtype);
+                for (size_t i : {1u, 2u}) {
+                    CHECK(outputs[i]->Dims() == stats_dims);
+                    CHECK(!outputs[i]->requires_grad());
+                    check_against_cpu(*outputs[i], *reference[i], DataType::kFLOAT32);
+                }
+                if (dtype == DataType::kFLOAT32) {
+                    std::cout << "PASS: FP32 LayerNorm output and per-token FP32 mean and rstd" << std::endl;
+                }
+                outputs[0]->Backward(seed);
+            }
+            reference[0]->Backward(make_tensor(ref_grad_values, input_dims, DataType::kFLOAT32, Device()));
+            CHECK(input->grad() && weight->grad() && bias->grad());
+            check_against_cpu(*input->grad(), *cpu_input->grad(), dtype);
+            check_against_cpu(*weight->grad(), *cpu_weight->grad(), affine_dtype);
+            check_against_cpu(*bias->grad(), *cpu_bias->grad(), affine_dtype);
+            if (dtype == DataType::kFLOAT32) {
+                std::cout << "PASS: FP32 LayerNorm backward computes three gradients and zeroes affine tails"
+                          << std::endl;
+            } else if (mixed) {
+                std::cout << "PASS: BF16 LayerNorm with FP32 affine parameters consumes FP32 Linear gradients"
+                          << std::endl;
+            } else {
+                std::cout << "PASS: FP16 LayerNorm output, FP32 statistics and three gradients" << std::endl;
+            }
+        }
+
+        LayerNorm empty_layer({3}, eps, device);
+        const std::vector<int64_t> empty_dims{2, 0, 3};
+        auto empty_input = std::make_shared<Tensor>(empty_dims, DataType::kFLOAT32, device)->RequiresGrad();
+        auto empty_output = empty_layer({empty_input}).at(0);
+        CHECK(empty_output->Dims() == empty_dims);
+        CHECK_EQ(empty_output->NumElements(), 0u);
+        empty_output->Backward(std::make_shared<Tensor>(empty_dims, DataType::kFLOAT32, device));
+        check_gradient(*empty_input, std::array<float, 0>{});
+        check_gradient(*empty_layer.parameter(LayerNorm::kParamWeightName), std::array<float, 3>{});
+        check_gradient(*empty_layer.parameter(LayerNorm::kParamBiasName), std::array<float, 3>{});
+        std::cout << "PASS: LayerNorm returns empty output and zero affine gradients for an empty sequence"
+                  << std::endl;
+    }
+
+    CheckAttentionSoftmax(device);
+    CheckSlice(device);
+    CheckTranspose(device);
+    CheckCausalMask(device);
+    CheckCausalSelfAttention(device);
+    CheckNewGelu(device);
+    CheckCrossEntropy(device);
+    CheckGradientAccumulationAndSgd(device);
+    CheckAdamUpdate(device);
+
+    tensor->Fill(2.5f);
+    host = tensor->To(Device());
+    for (size_t i = 0; i < values.size(); ++i) { CHECK_EQ(static_cast<const float *>(host.DataPtr())[i], 2.5f); }
+    std::cout << "PASS: FP32 Tensor::Fill via ACLNN, all four elements equal 2.5" << std::endl;
+
+    for (auto dtype : {DataType::kFLOAT16, DataType::kBFLOAT16}) {
+        auto low_precision = std::make_shared<Tensor>(tensor->To(dtype));
+        CHECK(low_precision->Dtype() == dtype);
+        auto fp32 = low_precision->To(DataType::kFLOAT32);
+        host = fp32.To(Device());
+        for (size_t i = 0; i < values.size(); ++i) { CHECK_EQ(static_cast<const float *>(host.DataPtr())[i], 2.5f); }
+        low_precision->Fill(-1.25f);
+        fp32 = low_precision->To(DataType::kFLOAT32);
+        host = fp32.To(Device());
+        for (size_t i = 0; i < values.size(); ++i) { CHECK_EQ(static_cast<const float *>(host.DataPtr())[i], -1.25f); }
+    }
+    auto view = tensor->View({4});
+    CHECK(view->Dims() == std::vector<int64_t>{4});
+    CHECK_EQ(view->DataPtr(), tensor->DataPtr());
+    std::cout << "PASS: FP16/BF16 Fill, Cast round trips, and zero-copy View" << std::endl;
+}

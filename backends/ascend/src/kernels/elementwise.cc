@@ -1,0 +1,396 @@
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <memory>
+#include <utility>
+#include <vector>
+
+#include "aclnnop/aclnn_add.h"
+#include "aclnnop/aclnn_div.h"
+#include "aclnnop/aclnn_exp.h"
+#include "aclnnop/aclnn_log.h"
+#include "aclnnop/aclnn_mul.h"
+#include "aclnnop/aclnn_pow.h"
+#include "aclnnop/aclnn_sub.h"
+#include "aclnnop/aclnn_tanh.h"
+#include "aclnnop/aclnn_tanh_backward.h"
+
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/tensor.h"
+
+#include "kernels/aclnn_utils.h"
+#include "kernels/reduction.h"
+
+namespace infini_train::kernels::ascend {
+namespace {
+
+void CheckElementwiseDtype(DataType dtype) {
+    CHECK(dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16) << "Ascend elementwise supports FP32 and BF16";
+}
+
+std::vector<int64_t> AlignBroadcastShape(const std::vector<int64_t> &lhs_dims, const std::vector<int64_t> &rhs_dims) {
+    CHECK_GE(lhs_dims.size(), rhs_dims.size()) << "Ascend broadcasts the right operand to the left shape";
+    std::vector<int64_t> aligned_dims(lhs_dims.size(), 1);
+    std::copy(rhs_dims.begin(), rhs_dims.end(), aligned_dims.end() - rhs_dims.size());
+    for (size_t axis = 0; axis < lhs_dims.size(); ++axis) {
+        CHECK(aligned_dims[axis] == 1 || aligned_dims[axis] == lhs_dims[axis])
+            << "Ascend cannot broadcast right operand on axis " << axis;
+    }
+    return aligned_dims;
+}
+
+template <auto Prepare, auto Launch>
+std::shared_ptr<Tensor> AddOrSub(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+    const auto device = a->GetDevice();
+    CHECK(device == b->GetDevice()) << "Ascend Add requires both operands on the same device";
+    CheckElementwiseDtype(a->Dtype());
+    CheckElementwiseDtype(b->Dtype());
+    const auto aligned_b_dims = AlignBroadcastShape(a->Dims(), b->Dims());
+    const auto dtype = PromoteDataTypes(a->Dtype(), b->Dtype());
+    auto output = std::make_shared<Tensor>(a->Dims(), dtype, device);
+    if (output->NumElements() == 0) {
+        return output;
+    }
+
+    auto promoted_a = CastIfNeeded(a, dtype);
+    auto promoted_b = CastIfNeeded(b, dtype);
+    Tensor aligned_b(*promoted_b, 0, aligned_b_dims);
+    auto a_desc = DescribeContiguousTensor(*promoted_a);
+    auto b_desc = DescribeContiguousTensor(aligned_b);
+    auto out_desc = DescribeContiguousTensor(*output);
+    auto alpha = DescribeFloatingScalar(1.0f, DataType::kFLOAT32);
+    RunOperator(
+        device,
+        [&](uint64_t *size, aclOpExecutor **executor) {
+            return Prepare(a_desc.get(), b_desc.get(), alpha.get(), out_desc.get(), size, executor);
+        },
+        Launch);
+    return output;
+}
+
+std::shared_ptr<Tensor> AddForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+    return AddOrSub<aclnnAddGetWorkspaceSize, aclnnAdd>(a, b);
+}
+
+std::shared_ptr<Tensor> SubForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+    return AddOrSub<aclnnSubGetWorkspaceSize, aclnnSub>(a, b);
+}
+
+std::shared_ptr<Tensor> ReduceBroadcastGradient(Tensor &grad, const std::vector<int64_t> &dims) {
+    const auto &out_dims = grad.Dims();
+    const auto aligned_dims = AlignBroadcastShape(out_dims, dims);
+    auto reduced = std::make_shared<Tensor>(dims, grad.Dtype(), grad.GetDevice());
+    if (grad.NumElements() == 0) {
+        reduced->Fill(0.0f);
+        return reduced;
+    }
+
+    Tensor aligned_reduced(*reduced, 0, aligned_dims);
+    std::vector<int64_t> axes;
+    for (size_t axis = 0; axis < out_dims.size(); ++axis) {
+        if (out_dims[axis] != aligned_dims[axis]) {
+            axes.push_back(static_cast<int64_t>(axis));
+        }
+    }
+    if (axes.empty()) {
+        aligned_reduced.CopyFrom(grad);
+    } else {
+        ReduceSum(grad, aligned_reduced, axes, true);
+    }
+    return reduced;
+}
+
+std::shared_ptr<Tensor> CopyGradient(Tensor &grad) {
+    auto copy = std::make_shared<Tensor>(grad.Dims(), grad.Dtype(), grad.GetDevice());
+    copy->CopyFrom(grad);
+    return copy;
+}
+
+std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> AddBackward(const std::shared_ptr<Tensor> &grad_output,
+                                                                        const std::vector<int64_t> &a_dims,
+                                                                        const std::vector<int64_t> &b_dims) {
+    CHECK(grad_output->Dims() == a_dims) << "Ascend Add gradient shape must match the forward output";
+    CheckElementwiseDtype(grad_output->Dtype());
+    // Independently owned gradients allow in-place accumulation by either input.
+    return {CopyGradient(*grad_output), ReduceBroadcastGradient(*grad_output, b_dims)};
+}
+
+std::shared_ptr<Tensor> AddScalarForward(const std::shared_ptr<Tensor> &input, float scalar) {
+    const auto dtype = input->Dtype();
+    if (dtype != DataType::kINT64) {
+        CheckElementwiseDtype(dtype);
+    }
+    const auto device = input->GetDevice();
+    auto output = std::make_shared<Tensor>(input->Dims(), dtype, device);
+    if (output->NumElements() == 0) {
+        return output;
+    }
+
+    const auto value = DescribeNumberScalar(scalar, dtype);
+    const auto alpha = DescribeNumberScalar(1.0f, dtype == DataType::kINT64 ? dtype : DataType::kFLOAT32);
+    auto in_desc = DescribeContiguousTensor(*input);
+    auto out_desc = DescribeContiguousTensor(*output);
+    RunOperator(
+        device,
+        [&](uint64_t *size, aclOpExecutor **executor) {
+            return aclnnAddsGetWorkspaceSize(in_desc.get(), value.get(), alpha.get(), out_desc.get(), size, executor);
+        },
+        aclnnAdds);
+    return output;
+}
+
+std::shared_ptr<Tensor> AddScalarBackward(const std::shared_ptr<Tensor> &grad_output) {
+    return CopyGradient(*grad_output);
+}
+
+std::shared_ptr<Tensor> MulScalarForward(const std::shared_ptr<Tensor> &input, float scalar) {
+    const auto dtype = input->Dtype();
+    CheckElementwiseDtype(dtype);
+    const auto device = input->GetDevice();
+    auto output = std::make_shared<Tensor>(input->Dims(), dtype, device);
+    if (output->NumElements() == 0) {
+        return output;
+    }
+
+    auto multiplier = DescribeFloatingScalar(scalar, dtype);
+    auto in_desc = DescribeContiguousTensor(*input);
+    auto out_desc = DescribeContiguousTensor(*output);
+    RunOperator(
+        device,
+        [&](uint64_t *size, aclOpExecutor **executor) {
+            return aclnnMulsGetWorkspaceSize(in_desc.get(), multiplier.get(), out_desc.get(), size, executor);
+        },
+        aclnnMuls);
+    return output;
+}
+
+std::shared_ptr<Tensor> MulScalarBackward(const std::shared_ptr<Tensor> &grad_output, float scalar) {
+    // The derivative is the same scalar, applied in the incoming gradient dtype.
+    return MulScalarForward(grad_output, scalar);
+}
+
+std::shared_ptr<Tensor> NegForward(const std::shared_ptr<Tensor> &input) { return MulScalarForward(input, -1.0f); }
+
+std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> SubBackward(const std::shared_ptr<Tensor> &grad_output,
+                                                                        const std::vector<int64_t> &a_dims,
+                                                                        const std::vector<int64_t> &b_dims) {
+    auto [da, db] = AddBackward(grad_output, a_dims, b_dims);
+    return {std::move(da), NegForward(db)};
+}
+
+template <auto Prepare, auto Launch>
+std::shared_ptr<Tensor> MulOrDiv(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+    const auto device = a->GetDevice();
+    CHECK(device == b->GetDevice());
+    CheckElementwiseDtype(a->Dtype());
+    CheckElementwiseDtype(b->Dtype());
+    const auto b_dims = AlignBroadcastShape(a->Dims(), b->Dims());
+    const auto dtype = PromoteDataTypes(a->Dtype(), b->Dtype());
+    auto output = std::make_shared<Tensor>(a->Dims(), dtype, device);
+    if (output->NumElements() == 0) {
+        return output;
+    }
+
+    auto lhs = CastIfNeeded(a, dtype);
+    auto rhs = CastIfNeeded(b, dtype);
+    Tensor aligned_rhs(*rhs, 0, b_dims);
+    auto lhs_desc = DescribeContiguousTensor(*lhs);
+    auto rhs_desc = DescribeContiguousTensor(aligned_rhs);
+    auto out_desc = DescribeContiguousTensor(*output);
+    RunOperator(
+        device,
+        [&](uint64_t *size, aclOpExecutor **executor) {
+            return Prepare(lhs_desc.get(), rhs_desc.get(), out_desc.get(), size, executor);
+        },
+        Launch);
+    return output;
+}
+
+std::shared_ptr<Tensor> MulForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+    return MulOrDiv<aclnnMulGetWorkspaceSize, aclnnMul>(a, b);
+}
+
+std::shared_ptr<Tensor> DivForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+    return MulOrDiv<aclnnDivGetWorkspaceSize, aclnnDiv>(a, b);
+}
+
+template <auto Prepare, auto Launch>
+std::shared_ptr<Tensor> UnaryForward(const std::shared_ptr<Tensor> &input) {
+    CheckElementwiseDtype(input->Dtype());
+    auto result = std::make_shared<Tensor>(input->Dims(), input->Dtype(), input->GetDevice());
+    if (result->NumElements() != 0) {
+        auto source = DescribeContiguousTensor(*input);
+        auto output = DescribeContiguousTensor(*result);
+        RunOperator(input->GetDevice(),
+                    [&](uint64_t *size, aclOpExecutor **executor) {
+                        return Prepare(source.get(), output.get(), size, executor);
+                    },
+                    Launch);
+    }
+    return result;
+}
+
+std::shared_ptr<Tensor> ExpForward(const std::shared_ptr<Tensor> &input) {
+    return UnaryForward<aclnnExpGetWorkspaceSize, aclnnExp>(input);
+}
+
+std::shared_ptr<Tensor> LogForward(const std::shared_ptr<Tensor> &input) {
+    return UnaryForward<aclnnLogGetWorkspaceSize, aclnnLog>(input);
+}
+
+std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> MulBackward(const std::shared_ptr<Tensor> &grad_output,
+                                                                        const std::shared_ptr<Tensor> &a,
+                                                                        const std::shared_ptr<Tensor> &b) {
+    CHECK(grad_output->Dims() == a->Dims());
+    const auto dtype = PromoteDataTypes(a->Dtype(), b->Dtype());
+    auto dy = CastIfNeeded(grad_output, dtype);
+    auto grad_a = MulForward(dy, b);
+    auto grad_b = MulForward(dy, a);
+    if (grad_b->Dims() != b->Dims()) {
+        grad_b = ReduceBroadcastGradient(*grad_b, b->Dims());
+    }
+    return {grad_a, grad_b};
+}
+
+std::shared_ptr<Tensor> PowForward(const std::shared_ptr<Tensor> &input, float scalar, bool scalar_is_base) {
+    const auto dtype = input->Dtype();
+    CheckElementwiseDtype(dtype);
+    const auto device = input->GetDevice();
+    auto output = std::make_shared<Tensor>(input->Dims(), dtype, device);
+    if (output->NumElements() == 0) {
+        return output;
+    }
+
+    auto value = DescribeFloatingScalar(scalar, dtype);
+    auto in_desc = DescribeContiguousTensor(*input);
+    auto out_desc = DescribeContiguousTensor(*output);
+    if (scalar_is_base) {
+        RunOperator(
+            device,
+            [&](uint64_t *size, aclOpExecutor **executor) {
+                return aclnnPowScalarTensorGetWorkspaceSize(value.get(), in_desc.get(), out_desc.get(), size, executor);
+            },
+            aclnnPowScalarTensor);
+    } else {
+        RunOperator(
+            device,
+            [&](uint64_t *size, aclOpExecutor **executor) {
+                return aclnnPowTensorScalarGetWorkspaceSize(in_desc.get(), value.get(), out_desc.get(), size, executor);
+            },
+            aclnnPowTensorScalar);
+    }
+    return output;
+}
+
+std::shared_ptr<Tensor> PowBackward(const std::shared_ptr<Tensor> &grad_output, const std::shared_ptr<Tensor> &input,
+                                    float scalar, bool scalar_is_base) {
+    CHECK(grad_output->Dims() == input->Dims() && grad_output->GetDevice() == input->GetDevice());
+    const auto dtype = PromoteDataTypes(grad_output->Dtype(), input->Dtype());
+    const float value = dtype == DataType::kBFLOAT16 ? static_cast<float>(BF16(scalar)) : scalar;
+    if (!scalar_is_base && value == 0.0f) {
+        // A constant power has zero derivative, including at x == 0.
+        auto grad = std::make_shared<Tensor>(input->Dims(), dtype, input->GetDevice());
+        grad->Fill(0.0f);
+        return grad;
+    }
+    auto x = CastIfNeeded(input, dtype);
+    auto power = PowForward(x, scalar_is_base ? value : value - 1.0f, scalar_is_base);
+    auto derivative = MulScalarForward(power, scalar_is_base ? std::log(value) : value);
+    return MulForward(grad_output, derivative);
+}
+
+std::shared_ptr<Tensor> TanhForward(const std::shared_ptr<Tensor> &input) {
+    const auto dtype = input->Dtype();
+    CheckElementwiseDtype(dtype);
+    const auto device = input->GetDevice();
+    auto output = std::make_shared<Tensor>(input->Dims(), dtype, device);
+    if (output->NumElements() == 0) {
+        return output;
+    }
+
+    auto x_desc = DescribeContiguousTensor(*input);
+    auto y_desc = DescribeContiguousTensor(*output);
+    RunOperator(
+        device,
+        [&](uint64_t *size, aclOpExecutor **executor) {
+            return aclnnTanhGetWorkspaceSize(x_desc.get(), y_desc.get(), size, executor);
+        },
+        aclnnTanh);
+    return output;
+}
+
+std::shared_ptr<Tensor> TanhBackward(const std::shared_ptr<Tensor> &grad_output, const std::shared_ptr<Tensor> &output) {
+    const auto device = output->GetDevice();
+    CHECK(grad_output->Dims() == output->Dims() && grad_output->GetDevice() == device);
+    const auto dtype = PromoteDataTypes(grad_output->Dtype(), output->Dtype());
+    CheckElementwiseDtype(dtype);
+    auto grad_input = std::make_shared<Tensor>(output->Dims(), dtype, device);
+    if (grad_input->NumElements() == 0) {
+        return grad_input;
+    }
+
+    // The derivative uses the saved tanh output, 1 - y*y.
+    auto dy = CastIfNeeded(grad_output, dtype);
+    auto y = CastIfNeeded(output, dtype);
+    auto dy_desc = DescribeContiguousTensor(*dy);
+    auto y_desc = DescribeContiguousTensor(*y);
+    auto dx_desc = DescribeContiguousTensor(*grad_input);
+    RunOperator(
+        device,
+        [&](uint64_t *size, aclOpExecutor **executor) {
+            return aclnnTanhBackwardGetWorkspaceSize(dy_desc.get(), y_desc.get(), dx_desc.get(), size, executor);
+        },
+        aclnnTanhBackward);
+    return grad_input;
+}
+
+void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate, const std::shared_ptr<Tensor> &tensor) {
+    const auto device = tensor->GetDevice();
+    CHECK(gradient->GetDevice() == device && gradient->Dims() == tensor->Dims());
+    CheckElementwiseDtype(gradient->Dtype());
+    const auto dtype = tensor->Dtype();
+    CheckElementwiseDtype(dtype);
+    if (tensor->NumElements() == 0) {
+        return;
+    }
+
+    // The destination belongs to the autograd or optimizer caller and keeps its dtype.
+    auto source = CastIfNeeded(gradient, dtype);
+    if (dtype == DataType::kBFLOAT16 && rate != 1.0f) {
+        source = MulScalarForward(source, rate);
+        rate = 1.0f;
+    }
+    auto alpha = DescribeFloatingScalar(rate, DataType::kFLOAT32);
+    auto dst_desc = DescribeContiguousTensor(*tensor);
+    auto src_desc = DescribeContiguousTensor(*source);
+    RunOperator(
+        device,
+        [&](uint64_t *size, aclOpExecutor **executor) {
+            return aclnnInplaceAddGetWorkspaceSize(dst_desc.get(), src_desc.get(), alpha.get(), size, executor);
+        },
+        aclnnInplaceAdd);
+}
+
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, AddForward, AddForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, AddBackward, AddBackward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, AddScalarForward, AddScalarForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, AddScalarBackward, AddScalarBackward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, SubForward, SubForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, SubBackward, SubBackward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, NegForward, NegForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, NegBackward, NegForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, DivForward, DivForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, ExpForward, ExpForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, LogForward, LogForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, MulForward, MulForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, MulBackward, MulBackward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, MulScalarForward, MulScalarForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, MulScalarBackward, MulScalarBackward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, PowForward, PowForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, PowBackward, PowBackward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, TanhForward, TanhForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, TanhBackward, TanhBackward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, AccumulateGrad, AccumulateGrad)
+
+} // namespace
+} // namespace infini_train::kernels::ascend
