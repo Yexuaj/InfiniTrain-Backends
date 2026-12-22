@@ -70,7 +70,11 @@ DeviceMemoryPool *FindDevicePool(detail::AscendMemoryPoolState &state, Device de
     return it == state.pools.end() ? nullptr : it->second.get();
 }
 
-void TrimAllFreeBlocks(DeviceMemoryPool &pool) {
+size_t TrimAllFreeBlocks(DeviceMemoryPool &pool) {
+    const auto reclaimed_bytes = pool.free_bytes;
+    if (reclaimed_bytes == 0) {
+        return 0;
+    }
     INFINI_ASCEND_CHECK(aclrtSynchronizeDevice());
     for (auto it = pool.blocks.begin(); it != pool.blocks.end();) {
         auto &block = it->second;
@@ -89,6 +93,7 @@ void TrimAllFreeBlocks(DeviceMemoryPool &pool) {
         it = pool.blocks.erase(it);
     }
     pool.free_blocks.clear();
+    return reclaimed_bytes;
 }
 
 void LogOutOfMemory(const DeviceMemoryPool &pool, size_t requested_size) {
@@ -206,6 +211,20 @@ void AscendMemoryPool::Release(Device device, Stream *stream, void *ptr) {
     pool->live_bytes -= block->capacity;
     pool->free_bytes += block->capacity;
     pool->free_blocks.emplace(block->capacity, ptr);
+}
+
+size_t AscendMemoryPool::ReclaimFreeBlocks(Device device) {
+    auto *pool = FindDevicePool(*impl_, device);
+    if (pool == nullptr) {
+        return 0;
+    }
+
+    std::lock_guard lock(pool->mutex);
+    if (pool->free_blocks.empty()) {
+        return 0;
+    }
+    ScopedAclContext context_guard(pool->context.get());
+    return TrimAllFreeBlocks(*pool);
 }
 
 void AscendMemoryPool::ResetHighWatermarks(Device device) const {

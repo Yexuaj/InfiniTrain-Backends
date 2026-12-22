@@ -144,18 +144,27 @@ std::shared_ptr<Tensor> CrossEntropyBackward(const std::shared_ptr<Tensor> &inpu
     return CastIfNeeded(grad_input, grad_output->Dtype());
 }
 
+std::shared_ptr<Tensor> NormalizeGatherIndices(const std::shared_ptr<Tensor> &index, int64_t axis_size);
+
 std::shared_ptr<Tensor> GatherForward(const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &index,
                                      int64_t dim) {
     CHECK(input->GetDevice() == index->GetDevice() && input->Dims().size() == index->Dims().size());
     CHECK(index->Dtype() == DataType::kINT32 || index->Dtype() == DataType::kINT64);
+    const auto rank = static_cast<int64_t>(input->Dims().size());
+    const auto axis = dim < 0 ? dim + rank : dim;
+    CHECK_GE(axis, 0) << "GatherForward axis out of range";
+    CHECK_LT(axis, rank) << "GatherForward axis out of range";
     auto result = std::make_shared<Tensor>(index->Dims(), input->Dtype(), input->GetDevice());
     if (result->NumElements() != 0) {
+        const auto axis_size = input->Dims()[axis];
+        CHECK_GT(axis_size, 0) << "GatherForward cannot index an empty source axis";
+        const auto normalized = NormalizeGatherIndices(index, axis_size);
         auto source = DescribeContiguousTensor(*input);
-        auto ids = DescribeContiguousTensor(*index);
+        auto ids = DescribeContiguousTensor(*normalized);
         auto output = DescribeContiguousTensor(*result);
         RunOperator(input->GetDevice(),
                     [&](uint64_t *size, aclOpExecutor **executor) {
-                        return aclnnGatherGetWorkspaceSize(source.get(), dim, ids.get(), output.get(), size, executor);
+                        return aclnnGatherGetWorkspaceSize(source.get(), axis, ids.get(), output.get(), size, executor);
                     },
                     aclnnGather);
     }

@@ -7,25 +7,39 @@ endif()
 set(CANN_PATH "${_cann_default}" CACHE PATH "Path to the Ascend CANN Toolkit")
 unset(_cann_default)
 
+# Keep the spelling of SDK symlinks so a switch between them invalidates discovery.
+cmake_path(ABSOLUTE_PATH CANN_PATH BASE_DIRECTORY "${CMAKE_SOURCE_DIR}" NORMALIZE
+  OUTPUT_VARIABLE _ascend_resolved_cann_path)
+if(DEFINED ASCEND_RESOLVED_CANN_PATH AND
+   NOT ASCEND_RESOLVED_CANN_PATH STREQUAL _ascend_resolved_cann_path)
+  foreach(_ascend_sdk_entry IN ITEMS
+      ASCEND_ACL_INCLUDE_DIR ASCEND_ACLNN_INCLUDE_DIR ASCEND_ACL_LIBRARY
+      ASCEND_ACLNN_BASE_LIBRARY ASCEND_ACLNN_MATH_LIBRARY ASCEND_ACLNN_NN_LIBRARY
+      ASCEND_HCCL_INCLUDE_DIR ASCEND_HCCL_LIBRARY ASCEND_HCOMM_LIBRARY)
+    unset(${_ascend_sdk_entry} CACHE)
+  endforeach()
+endif()
+set(ASCEND_RESOLVED_CANN_PATH "${_ascend_resolved_cann_path}" CACHE INTERNAL "Ascend CANN SDK path for discovery")
+
 find_path(ASCEND_ACL_INCLUDE_DIR NAMES acl/acl.h
-  HINTS "${CANN_PATH}/include" NO_DEFAULT_PATH REQUIRED)
+  HINTS "${_ascend_resolved_cann_path}/include" NO_DEFAULT_PATH REQUIRED)
 find_path(ASCEND_ACLNN_INCLUDE_DIR NAMES aclnnop/aclnn_fill_scalar.h
-  HINTS "${CANN_PATH}/include" "${CANN_PATH}/opp/include" NO_DEFAULT_PATH REQUIRED)
+  HINTS "${_ascend_resolved_cann_path}/include" "${_ascend_resolved_cann_path}/opp/include" NO_DEFAULT_PATH REQUIRED)
 find_library(ASCEND_ACL_LIBRARY NAMES ascendcl
-  HINTS "${CANN_PATH}/lib64" NO_DEFAULT_PATH REQUIRED)
+  HINTS "${_ascend_resolved_cann_path}/lib64" NO_DEFAULT_PATH REQUIRED)
 find_library(ASCEND_ACLNN_BASE_LIBRARY NAMES nnopbase
-  HINTS "${CANN_PATH}/lib64" NO_DEFAULT_PATH REQUIRED)
+  HINTS "${_ascend_resolved_cann_path}/lib64" NO_DEFAULT_PATH REQUIRED)
 find_library(ASCEND_ACLNN_MATH_LIBRARY NAMES opapi_math
-  HINTS "${CANN_PATH}/lib64" NO_DEFAULT_PATH REQUIRED)
+  HINTS "${_ascend_resolved_cann_path}/lib64" NO_DEFAULT_PATH REQUIRED)
 find_library(ASCEND_ACLNN_NN_LIBRARY NAMES opapi_nn
-  HINTS "${CANN_PATH}/lib64" NO_DEFAULT_PATH REQUIRED)
+  HINTS "${_ascend_resolved_cann_path}/lib64" NO_DEFAULT_PATH REQUIRED)
 find_path(ASCEND_HCCL_INCLUDE_DIR NAMES hccl/hccl.h
-  HINTS "${CANN_PATH}/include" NO_DEFAULT_PATH REQUIRED)
+  HINTS "${_ascend_resolved_cann_path}/include" NO_DEFAULT_PATH REQUIRED)
 find_library(ASCEND_HCCL_LIBRARY NAMES hccl
-  HINTS "${CANN_PATH}/lib64" NO_DEFAULT_PATH REQUIRED)
+  HINTS "${_ascend_resolved_cann_path}/lib64" NO_DEFAULT_PATH REQUIRED)
 # CANN 9.2 exports the HCCL group entry points from libhcomm.
 find_library(ASCEND_HCOMM_LIBRARY NAMES hcomm
-  HINTS "${CANN_PATH}/lib64" NO_DEFAULT_PATH REQUIRED)
+  HINTS "${_ascend_resolved_cann_path}/lib64" NO_DEFAULT_PATH REQUIRED)
 
 # Backend implementation archive.
 add_library(infini_train_backend_ascend STATIC
@@ -83,15 +97,47 @@ link_infini_train_exe(infini_train_backend_ascend_executable
   EXTRA_ARCHIVES infini_train_backend_ascend
 )
 
-# Standalone hardware smoke programs, built explicitly on request.
-add_executable(ascend_smoke EXCLUDE_FROM_ALL tests/smoke.cc tests/transformer_smoke.cc)
-target_link_libraries(ascend_smoke PRIVATE InfiniTrain::Backend::AscendExecutable)
+if(BUILD_TEST)
+  if(NOT COMMAND infini_train_add_privateuse1_test_suites)
+    message(FATAL_ERROR
+      "The selected InfiniTrain revision does not provide PrivateUse1 test suites. "
+      "Update INFINITRAIN_SOURCE_DIR or the pinned submodule revision.")
+  endif()
 
-add_executable(ascend_mnist_smoke EXCLUDE_FROM_ALL
-  tests/mnist_smoke.cc
-  "${INFINITRAIN_SOURCE_DIR}/example/mnist/net.cc"
-)
-target_link_libraries(ascend_mnist_smoke PRIVATE InfiniTrain::Backend::AscendExecutable)
+  # The target suffix and CTest label identify this provider; execution still
+  # uses the backend-neutral PrivateUse1 device and GTest prefix.
+  block(SCOPE_FOR VARIABLES)
+    # InfiniTrain v0.7.0 resolves common test sources via PROJECT_SOURCE_DIR.
+    # Scope that path to InfiniTrain while creating its provider test targets.
+    set(PROJECT_SOURCE_DIR "${INFINITRAIN_SOURCE_DIR}")
+    infini_train_add_privateuse1_test_suites(
+      BACKEND_NAME ${INFINITRAIN_BACKEND}
+      DEVICE_INDEX 0
+      LINK_LIBRARIES InfiniTrain::Backend::AscendExecutable
+      BACKEND_HEADER "infini_train_ascend/backend.h"
+      BACKEND_REGISTRAR infini_train::ascend::RegisterBackend
+      TEST_TIMEOUT 300
+      RUN_SERIAL
+    )
+  endblock()
+endif()
+
+option(INFINITRAIN_ASCEND_BUILD_SMOKE "Build standalone Ascend hardware smoke targets" ${BUILD_TEST})
+if(INFINITRAIN_ASCEND_BUILD_SMOKE)
+  add_executable(ascend_smoke EXCLUDE_FROM_ALL tests/smoke.cc tests/transformer_smoke.cc)
+  target_include_directories(ascend_smoke PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_link_libraries(ascend_smoke PRIVATE InfiniTrain::Backend::AscendExecutable)
+
+  if(EXISTS "${INFINITRAIN_SOURCE_DIR}/example/mnist/net.cc")
+    add_executable(ascend_mnist_smoke EXCLUDE_FROM_ALL
+      tests/mnist_smoke.cc
+      "${INFINITRAIN_SOURCE_DIR}/example/mnist/net.cc"
+    )
+    target_link_libraries(ascend_mnist_smoke PRIVATE InfiniTrain::Backend::AscendExecutable)
+  else()
+    message(STATUS "Skipping ascend_mnist_smoke because the upstream MNIST source is missing")
+  endif()
+endif()
 
 # Model examples reuse upstream sources with the Ascend registration callback.
 if(INFINITRAIN_BACKENDS_BUILD_EXAMPLES)

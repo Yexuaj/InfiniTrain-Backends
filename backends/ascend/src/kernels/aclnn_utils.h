@@ -48,6 +48,8 @@ inline AclIntArray DescribeIntArray(std::span<const int64_t> values) {
 }
 
 inline AclScalar DescribeFloatingScalar(float scalar, DataType dtype) {
+    CHECK(dtype == DataType::kFLOAT32 || dtype == DataType::kFLOAT16 || dtype == DataType::kBFLOAT16)
+        << "DescribeFloatingScalar requires a floating-point dtype";
     // Match MACA by converting the scalar to the operand dtype before computing.
     FP16 fp16(scalar);
     BF16 bf16(scalar);
@@ -63,16 +65,34 @@ inline AclScalar DescribeFloatingScalar(float scalar, DataType dtype) {
 }
 
 inline AclScalar DescribeNumberScalar(float scalar, DataType dtype, const char *op = "Ascend") {
-    if (dtype != DataType::kINT64) {
+    const auto describe = [](auto value, aclDataType acl_dtype) {
+        AclScalar desc(aclCreateScalar(&value, acl_dtype), aclDestroyScalar);
+        CHECK(desc != nullptr) << aclGetRecentErrMsg();
+        return desc;
+    };
+    switch (dtype) {
+    case DataType::kFLOAT32:
+    case DataType::kFLOAT16:
+    case DataType::kBFLOAT16:
         return DescribeFloatingScalar(scalar, dtype);
+    case DataType::kINT64:
+        CHECK_GE(static_cast<double>(scalar), -0x1p63) << op << " scalar must fit INT64";
+        CHECK_LT(static_cast<double>(scalar), 0x1p63) << op << " scalar must fit INT64";
+        return describe(static_cast<int64_t>(scalar), ACL_INT64);
+    case DataType::kINT32:
+        CHECK_GE(static_cast<double>(scalar), -0x1p31) << op << " scalar must fit INT32";
+        CHECK_LT(static_cast<double>(scalar), 0x1p31) << op << " scalar must fit INT32";
+        return describe(static_cast<int32_t>(scalar), ACL_INT32);
+    case DataType::kUINT8:
+        CHECK_GE(scalar, 0.0f) << op << " scalar must fit UINT8";
+        CHECK_LT(scalar, 256.0f) << op << " scalar must fit UINT8";
+        return describe(static_cast<uint8_t>(scalar), ACL_UINT8);
+    case DataType::kBOOL:
+        return describe(scalar != 0.0f, ACL_BOOL);
+    default:
+        LOG(FATAL) << op << " has unsupported Ascend scalar dtype " << static_cast<int>(dtype);
+        return AclScalar(nullptr, aclDestroyScalar);
     }
-    // Keep vocabulary offsets and token indices in the integer domain.
-    CHECK_GE(static_cast<double>(scalar), -0x1p63) << op << " scalar must fit INT64";
-    CHECK_LT(static_cast<double>(scalar), 0x1p63) << op << " scalar must fit INT64";
-    auto value = static_cast<int64_t>(scalar);
-    AclScalar desc(aclCreateScalar(&value, ACL_INT64), aclDestroyScalar);
-    CHECK(desc != nullptr) << aclGetRecentErrMsg();
-    return desc;
 }
 
 inline std::shared_ptr<Tensor> CastIfNeeded(const std::shared_ptr<Tensor> &tensor, DataType dtype) {

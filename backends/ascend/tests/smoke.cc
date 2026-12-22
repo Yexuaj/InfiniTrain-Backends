@@ -22,6 +22,7 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/comm.h"
 #include "infini_train/include/autograd/function.h"
 #include "infini_train/include/autograd/linear.h"
 #include "infini_train/include/autograd/normalization.h"
@@ -51,6 +52,7 @@
 #include "infini_train/include/tensor.h"
 
 #include "infini_train_ascend/backend.h"
+#include "runtime/ascend_memory_pool.h"
 
 namespace {
 
@@ -1117,6 +1119,21 @@ ElementwiseTensor ApplyScatterAdd(const ElementwiseTensor &values, const Element
     return std::make_shared<infini_train::autograd::ScatterAdd>(dim, output_shape)->Apply({values, index}).at(0);
 }
 
+void CheckClippedGather(Device device) {
+    const std::array<int64_t, 4> ids{-5, -4, -1, 4};
+    for (const auto index_dtype : {DataType::kINT32, DataType::kINT64}) {
+        const auto index = MakeGatherIndex(device, index_dtype, {4}, ids);
+        for (const auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+            const auto data = MakeElementwiseTensor(device, dtype, {4}, std::array{7.0f, 4.0f, -1.0f, 5.0f});
+            const auto dy = MakeElementwiseTensor(device, dtype, {4}, std::array{1.0f, 2.0f, 4.0f, 8.0f});
+            CheckElementwiseValues("GatherForward clips signed indices", data->Gather(-1, index), device, dtype, {4},
+                                   std::array{7.0f, 7.0f, 5.0f, 5.0f}, true);
+            CheckElementwiseValues("GatherBackward clips signed indices", DispatchGatherBackward(dy, index, -1, {4}),
+                                   device, dtype, {4}, std::array{3.0f, 0.0f, 0.0f, 12.0f}, true);
+        }
+    }
+}
+
 void CheckGatherBackward(Device device) {
     const std::vector<int64_t> target{2, 4}, indices_shape{2, 3};
     const std::array<int64_t, 6> ids{1, 1, -1, 0, 0, 2};
@@ -1487,6 +1504,8 @@ void RejectComparison(Device device, std::string_view mode) {
         lhs->Lt(make(Device(), kFp32, {2, 3, 4}));
     } else if (mode == "shape") {
         lhs->Le(make(device, kFp32, {2, 2, 4}));
+    } else if (mode == "or-shape") {
+        make(device, kFp32, {2, 3})->Or(make(device, kFp32, {2}));
     } else if (mode == "rank") {
         lhs->Ge(make(device, kFp32, {1, 2, 3, 4}));
     } else if (mode == "dtype") {
@@ -1524,6 +1543,148 @@ void RejectInvalidGather(Device device, std::string_view mode) {
         LOG(FATAL) << "Unknown Gather smoke mode " << mode;
     }
     LOG(FATAL) << "Invalid GatherBackward arguments were accepted " << mode;
+}
+
+void CheckOrBroadcast(Device device) {
+    const std::vector<int64_t> lhs_shape{2, 3}, rhs_shape{3};
+    const std::array<float, 6> zeros{}, expected{0, 1, 0, 0, 1, 0};
+    const std::array<float, 3> rhs_values{0, 1, 0};
+    for (const auto dtype : {kFp32, kBf16}) {
+        const auto lhs = MakeElementwiseTensor(device, dtype, lhs_shape, zeros);
+        const auto rhs = MakeElementwiseTensor(device, dtype, rhs_shape, rhs_values);
+        CheckComparisonResult("OrForward trailing broadcast", lhs->Or(rhs), lhs, dtype, expected);
+    }
+    const auto ints = MakeGatherIndex(device, kInt64, lhs_shape, std::array<int64_t, 6>{});
+    const auto int_rhs = MakeGatherIndex(device, kInt64, rhs_shape, std::array<int64_t, 3>{0, 1, 0});
+    CheckComparisonResult("OrForward trailing broadcast", ints->Or(int_rhs), ints, kInt64, expected);
+    const auto floats = MakeElementwiseTensor(device, kFp32, rhs_shape, rhs_values);
+    CheckComparisonResult("OrForward mixed dtype promotion", ints->Or(floats), ints, kFp32, expected);
+}
+
+template <typename T>
+void CheckNumberScalar(Device device, DataType dtype, const std::array<T, 3> &values) {
+    const std::vector<int64_t> shape{3};
+    Tensor host(shape, dtype);
+    std::copy(values.begin(), values.end(), static_cast<T *>(host.DataPtr()));
+    const auto input = std::make_shared<Tensor>(host.To(device));
+    const auto verify = [&](const char *label, const ElementwiseTensor &output, const std::array<T, 3> &expected) {
+        CHECK(output->GetDevice() == device && output->Dims() == shape && output->Dtype() == dtype) << label;
+        const auto host_output = output->To(Device());
+        const auto *actual = static_cast<const T *>(host_output.DataPtr());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            if constexpr (std::is_same_v<T, infini_train::BF16>) {
+                CHECK_EQ(static_cast<float>(actual[i]), static_cast<float>(expected[i])) << label << " element " << i;
+            } else {
+                CHECK_EQ(actual[i], expected[i]) << label << " element " << i;
+            }
+        }
+    };
+
+    verify("EqualsScalarForward one", input->Equals(1.0f), {T(1), T(0), T(0)});
+    const auto zero_mask = input->Equals(0.0f);
+    verify("EqualsScalarForward zero", zero_mask, {T(0), T(1), T(0)});
+    std::cout << "PASS: EqualsScalarForward scalar storage " << infini_train::kDataTypeToDesc.at(dtype) << std::endl;
+    // CANN 9.2.0 supports UINT8 scalar comparison but excludes UINT8 from InplaceMaskedFillScalar.
+    if (dtype != DataType::kUINT8) {
+        verify("ApplyMask zero", input->MaskedFill(input, 0.0f), {T(0), T(0), values[2]});
+        verify("ApplyMask one", input->MaskedFill(zero_mask, 1.0f), {T(1), T(1), values[2]});
+        std::cout << "PASS: ApplyMask scalar storage " << infini_train::kDataTypeToDesc.at(dtype) << std::endl;
+    }
+}
+
+void CheckNumberScalars(Device device) {
+    CheckNumberScalar(device, DataType::kINT32, std::array<int32_t, 3>{1, 0, 1065353216});
+    CheckNumberScalar(device, DataType::kINT64, std::array<int64_t, 3>{1, 0, -9});
+    CheckNumberScalar(device, DataType::kUINT8, std::array<uint8_t, 3>{1, 0, 255});
+    CheckNumberScalar(device, kFp32, std::array{1.0f, 0.0f, -3.5f});
+    using infini_train::BF16;
+    CheckNumberScalar(device, kBf16, std::array{BF16(1.0f), BF16(0.0f), BF16(-3.5f)});
+
+    Tensor host({2}, DataType::kBOOL);
+    auto *values = static_cast<bool *>(host.DataPtr());
+    values[0] = true;
+    values[1] = false;
+    const auto input = std::make_shared<Tensor>(host.To(device));
+    const auto check = [&](const ElementwiseTensor &result, bool first, bool second) {
+        CHECK(result->Dims() == input->Dims() && result->Dtype() == DataType::kBOOL);
+        const auto host_result = result->To(Device());
+        const auto *actual = static_cast<const bool *>(host_result.DataPtr());
+        CHECK_EQ(actual[0], first);
+        CHECK_EQ(actual[1], second);
+    };
+    check(input->Equals(1.0f), true, false);
+    const auto false_mask = input->Equals(0.0f);
+    check(false_mask, false, true);
+    check(input->MaskedFill(input, 0.0f), false, false);
+    check(input->MaskedFill(false_mask, 1.0f), true, true);
+    std::cout << "PASS: EqualsScalarForward and ApplyMask scalar storage BOOL" << std::endl;
+}
+
+void CheckSplitMixedGradients(Device device) {
+    const std::vector<int64_t> small{2, 2}, wide{2, 4};
+    const std::array<float, 4> x_values{1, -2, 3, 1}, v_values{2, -1, 1, 3}, ones{1, 1, 1, 1};
+    const std::array<float, 8> w_values{1, 2, 3, 4, -2, 1, 0, 2};
+    const auto make_leaves = [&](Device where) {
+        return std::array{
+            std::make_shared<Tensor>(x_values.data(), small, kFp32, where)->RequiresGrad(),
+            std::make_shared<Tensor>(w_values.data(), wide, kFp32, where)->RequiresGrad(),
+            std::make_shared<Tensor>(v_values.data(), small, kFp32, where)->RequiresGrad(),
+        };
+    };
+    for (const bool matmul_first : {false, true}) {
+        const auto cpu = make_leaves(Device());
+        const auto cpu_parts = cpu[0]->Matmul(cpu[1])->Split(2, 1);
+        const auto cpu_result = matmul_first ? cpu_parts[0]->Matmul(cpu[2])->Add(cpu_parts[1])
+                                             : cpu_parts[0]->Add(cpu_parts[1]->Matmul(cpu[2]));
+        cpu_result->Backward(std::make_shared<Tensor>(ones.data(), small, kFp32));
+
+        const auto npu = make_leaves(device);
+        std::shared_ptr<infini_train::autograd::Function> split;
+        const auto result = [&] {
+            infini_train::AutocastGuard autocast(device.type(), kBf16);
+            const auto parts = npu[0]->Matmul(npu[1])->Split(2, 1);
+            split = parts[0]->grad_fn();
+            return matmul_first ? parts[0]->Matmul(npu[2])->Add(parts[1]) : parts[0]->Add(parts[1]->Matmul(npu[2]));
+        }();
+        CHECK(result->Dtype() == kBf16);
+        auto hook = split->RegisterBackwardPreHook([&](auto *, const auto &grads) {
+            CHECK_EQ(grads.size(), 2);
+            CHECK(grads[matmul_first ? 0 : 1]->Dtype() == kFp32);
+            CHECK(grads[matmul_first ? 1 : 0]->Dtype() == kBf16);
+        });
+        result->Backward(MakeElementwiseTensor(device, kBf16, small, ones));
+        hook->Remove();
+        const auto *order = matmul_first ? "SplitBackward Matmul + identity" : "SplitBackward identity + Matmul";
+        for (size_t i = 0; i < cpu.size(); ++i) {
+            CheckElementwiseValues(order, npu[i]->grad(), device, kFp32, cpu[i]->Dims(),
+                                   ReadElementwiseTensor(*cpu[i]->grad()), true);
+        }
+    }
+}
+
+void CheckPoolReclaim(Device device) {
+    auto *runtime = infini_train::core::GetDeviceGuardImpl(device.type());
+    using infini_train::core::ascend::ReclaimAscendMemoryPool;
+    constexpr size_t bytes = 8 * 1024 * 1024;
+    const std::vector<int64_t> shape{bytes / sizeof(float)};
+    const auto live = MakeElementwiseTensor(device, kFp32, {1}, std::array{13.0f});
+    ReclaimAscendMemoryPool(device);
+    {
+        auto cached = std::make_shared<Tensor>(shape, kFp32, device);
+        cached->Fill(1.0f);
+    }
+    runtime->ResetMemPoolHighWatermarks(device);
+    const auto reserved_before = runtime->GetMemPoolPeakMB(device).second;
+    CHECK_GE(ReclaimAscendMemoryPool(device), bytes);
+    runtime->ResetMemPoolHighWatermarks(device);
+    const auto reserved_after = runtime->GetMemPoolPeakMB(device).second;
+    CHECK_GE(reserved_before, reserved_after + 8);
+    CheckElementwiseValues("Reclaim preserves live allocations", live, device, kFp32, {1}, std::array{13.0f}, true);
+    const auto next = std::make_shared<Tensor>(shape, kFp32, device);
+    next->Fill(2.0f);
+    auto tail = std::make_shared<Tensor>(*next, bytes - sizeof(float), std::vector<int64_t>{1});
+    CheckElementwiseValues("Allocation after pool reclaim", tail, device, kFp32, {1}, std::array{2.0f}, true);
+    std::cout << "PASS: Ascend reserved MiB reduced from " << reserved_before << " to " << reserved_after << std::endl;
 }
 
 void CheckGradientAccumulationAndSgd(infini_train::Device device) {
@@ -2237,6 +2398,41 @@ void CheckCausalSelfAttention(infini_train::Device device) {
     }
 }
 
+void CheckDifferentiableBroadcast(Device::DeviceType type, const infini_train::nn::parallel::ProcessGroup *group) {
+    const std::vector<Device> devices{Device(type, 0), Device(type, 1)};
+    const std::array<std::vector<float>, 2> values{{{1, 3, -5, 7}, {2, -4, 6, -8, 10}}};
+    for (const auto dtype : {kFp32, kBf16}) {
+        for (size_t root = 0; root < devices.size(); ++root) {
+            const auto source = devices[root];
+            infini_train::core::DeviceGuard guard(source);
+            std::vector<ElementwiseTensor> inputs;
+            for (const auto &data : values) {
+                const std::vector<int64_t> shape{static_cast<int64_t>(data.size())};
+                inputs.push_back(MakeElementwiseTensor(source, dtype, shape, data)->RequiresGrad());
+            }
+            std::cout << "CHECK: differentiable Broadcast root " << root << " "
+                      << infini_train::kDataTypeToDesc.at(dtype) << std::endl;
+            const auto replicas = std::make_shared<infini_train::autograd::comm::Broadcast>(devices, group)->Apply(inputs);
+            CHECK_EQ(replicas.size(), devices.size() * inputs.size());
+            for (size_t rank = 0; rank < devices.size(); ++rank) {
+                for (size_t i = 0; i < inputs.size(); ++i) {
+                    const auto &replica = replicas[rank * inputs.size() + i];
+                    CheckElementwiseValues("differentiable Broadcast forward", replica, devices[rank], dtype,
+                                           inputs[i]->Dims(), values[i], true);
+                    CHECK(replica->grad_fn());
+                    const std::vector<float> ones(values[i].size(), 1.0f);
+                    replica->Backward(MakeElementwiseTensor(devices[rank], dtype, inputs[i]->Dims(), ones));
+                }
+            }
+            for (const auto &input : inputs) {
+                const std::vector<float> twos(input->NumElements(), 2.0f);
+                CheckElementwiseValues("Broadcast::Backward ReduceAddCoalesced", input->grad(), source, dtype,
+                                       input->Dims(), twos, true);
+            }
+        }
+    }
+}
+
 void CheckHcclCollectives(infini_train::Device::DeviceType type) {
     using infini_train::DataType;
     using infini_train::Device;
@@ -2283,6 +2479,7 @@ void CheckHcclCollectives(infini_train::Device::DeviceType type) {
         {ReduceOpType::kMax, "MAX", {5.0f, 2.0f, 7.0f, 4.0f}},
         {ReduceOpType::kAvg, "AVG", {3.0f, 0.5f, 2.0f, 1.0f}},
     }};
+    const ReductionCase minimum{ReduceOpType::kMin, "MIN", {1.0f, -1.0f, -3.0f, -2.0f}};
     // ProcessGroup::Broadcast is in-place. Use the CCL interface to pass distinct send and receive views.
     auto *ccl = infini_train::core::GetCclImpl(type);
     const int devices[]{0, 1};
@@ -2327,6 +2524,31 @@ void CheckHcclCollectives(infini_train::Device::DeviceType type) {
                     check(tensor, expected, name);
                     finish(work);
                 }
+
+                const auto *comm = broadcast_comms[rank].get();
+                auto *stream = runtime->GetStream(device);
+                ccl->Reduce(nullptr, nullptr, 0, dtype, ReduceOpType::kSum, 0, comm, stream);
+                const std::array<float, 4> sentinel{-99, -99, -99, -99};
+                const auto check_reduce = [&](int root, const ReductionCase &reduction, bool grouped) {
+                    const auto output = make(sentinel);
+                    if (grouped) {
+                        infini_train::core::CclGroupGuard group_guard(type);
+                        ccl->Reduce(source->DataPtr(), output->DataPtr(), source->NumElements(), dtype, reduction.op,
+                                    root, comm, stream);
+                    } else {
+                        ccl->Reduce(source->DataPtr(), output->DataPtr(), source->NumElements(), dtype, reduction.op,
+                                    root, comm, stream);
+                    }
+                    runtime->SynchronizeStream(stream);
+                    check(output, static_cast<int>(rank) == root ? reduction.expected : sentinel, reduction.name);
+                };
+                for (const int root : {0, 1}) {
+                    for (const auto &reduction : reductions) {
+                        check_reduce(root, reduction, false);
+                    }
+                    check_reduce(root, minimum, false);
+                }
+                check_reduce(0, reductions[0], true);
 
                 tensor->CopyFrom(*source);
                 const auto broadcast = group->Broadcast({tensor}, /*root_rank_in_group=*/1, /*async_op=*/true);
@@ -2389,6 +2611,8 @@ void CheckHcclCollectives(infini_train::Device::DeviceType type) {
         for (const auto &reduction : reductions) {
             std::cout << "PASS: " << precision << " HCCL AllReduce " << reduction.name << std::endl;
         }
+        std::cout << "PASS: " << precision << " HCCL Reduce SUM/MAX/MIN/AVG with roots 0 and 1 and grouped SUM"
+                  << std::endl;
         for (const auto *operation : {"Broadcast from rank 1", "unaligned non-in-place Broadcast with sentinels",
                                       "AllGather in rank order", "ReduceScatter SUM", "in-place ReduceScatter AVG",
                                       "in-place AllGather"}) {
@@ -2431,6 +2655,7 @@ void CheckHcclCollectives(infini_train::Device::DeviceType type) {
     }
     for (auto &worker : routing_workers) { worker.join(); }
     std::cout << "PASS: UINT8 HCCL AllGather with BOOL Cast and Slice round trip" << std::endl;
+    CheckDifferentiableBroadcast(type, group);
 }
 
 void CheckHcclPointToPoint(infini_train::Device::DeviceType type) {
@@ -2842,6 +3067,7 @@ int main(int argc, char **argv) {
         infini_train::core::DeviceGuard guard(device);
         if (mode == "check" && argc == 3) {
             CheckComparisons(device);
+            CheckOrBroadcast(device);
         } else if (mode == "reject" && argc == 4) {
             RejectComparison(device, argv[3]);
         } else {
@@ -3750,6 +3976,11 @@ int main(int argc, char **argv) {
     CheckSlice(device);
     CheckTranspose(device);
     CheckCausalMask(device);
+    CheckSplitMixedGradients(device);
+    CheckOrBroadcast(device);
+    CheckNumberScalars(device);
+    CheckClippedGather(device);
+    CheckPoolReclaim(device);
     CheckCausalSelfAttention(device);
     CheckNewGelu(device);
     CheckCrossEntropy(device);

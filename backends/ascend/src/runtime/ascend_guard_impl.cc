@@ -343,6 +343,10 @@ public:
         Memcpy(dst, src, count, kind);
     }
 
+    size_t ReclaimMemoryPool(Device device) {
+        return memory_pool_.ReclaimFreeBlocks(device);
+    }
+
     void ResetMemPoolHighWatermarks(Device device) const override {
         memory_pool_.ResetHighWatermarks(device);
     }
@@ -394,6 +398,12 @@ private:
 };
 
 } // namespace
+
+size_t ReclaimAscendMemoryPool(Device device) {
+    CHECK(device.type() == Device::DeviceType::kPrivateUse1);
+    auto *impl = static_cast<AscendGuardImpl *>(GetDeviceGuardImpl(device.type()));
+    return impl->ReclaimMemoryPool(device);
+}
 
 ScopedAclContext::ScopedAclContext(aclrtContext context) : context_(context) {
     // Resource destructors may run on a thread without a selected Ascend device.

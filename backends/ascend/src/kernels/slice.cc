@@ -176,7 +176,31 @@ std::vector<std::shared_ptr<Tensor>> ConcatBackward(const std::shared_ptr<Tensor
 
 std::shared_ptr<Tensor> SplitBackward(const std::vector<int64_t> &shape, int64_t, int dim,
                                       const std::vector<std::shared_ptr<Tensor>> &grads) {
-    auto grad = ConcatForward(grads, dim);
+    CHECK(!grads.empty());
+    const auto first_dtype = grads.front()->Dtype();
+    auto dtype = first_dtype;
+    bool mixed = false;
+    for (const auto &branch_grad : grads) {
+        const auto branch_dtype = branch_grad->Dtype();
+        if (branch_dtype != first_dtype) {
+            CHECK(IsFloatingPointDType(first_dtype) && IsFloatingPointDType(branch_dtype))
+                << "SplitBackward requires a common dtype for non-floating gradients";
+            dtype = PromoteDataTypes(dtype, branch_dtype);
+            mixed = true;
+        }
+    }
+
+    auto grad = [&]() {
+        if (!mixed) {
+            return ConcatForward(grads, dim);
+        }
+        std::vector<std::shared_ptr<Tensor>> promoted_grads;
+        promoted_grads.reserve(grads.size());
+        for (const auto &branch_grad : grads) {
+            promoted_grads.push_back(CastIfNeeded(branch_grad, dtype));
+        }
+        return ConcatForward(promoted_grads, dim);
+    }();
     CHECK(grad->Dims() == shape);
     return grad;
 }

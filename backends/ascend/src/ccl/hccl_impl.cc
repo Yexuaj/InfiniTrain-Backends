@@ -5,11 +5,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <exception>
+#include <future>
 #include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -24,6 +28,7 @@
 #include "infini_train/include/nn/parallel/global.h"
 #include "infini_train/include/nn/parallel/reduce_op_type.h"
 #include "kernels/aclnn_utils.h"
+#include "runtime/ascend_memory_pool.h"
 #include "runtime/ascend_runtime.h"
 
 namespace infini_train::core::ascend {
@@ -128,8 +133,10 @@ HcclReduceOp ToHcclReduceOp(ReduceOpType op) {
         return HCCL_REDUCE_SUM;
     case ReduceOpType::kMax:
         return HCCL_REDUCE_MAX;
+    case ReduceOpType::kMin:
+        return HCCL_REDUCE_MIN;
     default:
-        LOG(FATAL) << "Ascend collectives support SUM, MAX, and AVG";
+        LOG(FATAL) << "Ascend collectives support SUM, MAX, MIN, and AVG";
         return HCCL_REDUCE_RESERVED;
     }
 }
@@ -171,7 +178,7 @@ void CopyD2DOnStream(void *dst, const void *src, size_t bytes, aclrtStream strea
 class LocalP2PMailbox {
 public:
     LocalP2PMailbox(const std::vector<int32_t> &devices, std::vector<std::shared_ptr<void>> contexts)
-        : contexts_(std::move(contexts)), peer_access_(devices.size(), std::vector<bool>(devices.size())),
+        : devices_(devices), contexts_(std::move(contexts)), peer_access_(devices.size(), std::vector<bool>(devices.size())),
           channels_(devices.size() * devices.size()), free_slots_(devices.size()),
           free_consumed_events_(devices.size()), retired_(devices.size()) {
         for (size_t dst = 0; dst < devices.size(); ++dst) {
@@ -197,7 +204,13 @@ public:
                 FreeSlot(unused);
             }
             if (slot.staging == nullptr) {
-                INFINI_ASCEND_CHECK(aclrtMalloc(&slot.staging, bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+                auto alloc_status = aclrtMalloc(&slot.staging, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+                if (alloc_status != ACL_SUCCESS) {
+                    ReclaimAscendMemoryPool(Device(Device::DeviceType::kPrivateUse1, devices_[src]));
+                    ReleaseIdleSlots(src);
+                    alloc_status = aclrtMalloc(&slot.staging, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+                }
+                INFINI_ASCEND_CHECK(alloc_status);
                 slot.capacity = bytes;
                 INFINI_ASCEND_CHECK(aclrtCreateEventExWithFlag(&slot.ready_event, ACL_EVENT_SYNC));
             }
@@ -376,8 +389,8 @@ private:
         INFINI_ASCEND_CHECK(aclrtFree(slot.staging));
     }
 
-    StagingSlot AcquireSlot(int src, size_t bytes, std::vector<StagingSlot> &evicted) {
-        std::lock_guard lock(mutex_);
+    // Called with mutex_ held.
+    void RecycleCompletedSlots(int src) {
         auto &free = free_slots_[src];
         auto &retired = retired_[src];
         // Only the destination completion event makes a staging buffer safe to reuse.
@@ -392,6 +405,25 @@ private:
             free.push_back(entry.slot);
             return true;
         });
+    }
+
+    void ReleaseIdleSlots(int src) {
+        std::vector<StagingSlot> unused;
+        {
+            std::lock_guard lock(mutex_);
+            RecycleCompletedSlots(src);
+            unused.swap(free_slots_[src]);
+        }
+        // Send has selected the source ACL context.
+        for (const auto &slot : unused) {
+            FreeSlot(slot);
+        }
+    }
+
+    StagingSlot AcquireSlot(int src, size_t bytes, std::vector<StagingSlot> &evicted) {
+        std::lock_guard lock(mutex_);
+        RecycleCompletedSlots(src);
+        auto &free = free_slots_[src];
 
         const auto max_capacity = std::max(size_t{4096}, bytes + std::min(bytes, std::numeric_limits<size_t>::max() - bytes));
         auto best = free.end();
@@ -421,6 +453,7 @@ private:
         return result;
     }
 
+    const std::vector<int32_t> devices_;
     const std::vector<std::shared_ptr<void>> contexts_;
     std::vector<std::vector<bool>> peer_access_;
     std::deque<Channel> channels_;
@@ -456,6 +489,28 @@ public:
     HcclComm handle() const { return CHECK_NOTNULL(handle_); }
     const std::shared_ptr<LocalP2PMailbox> &local_p2p() const { return local_p2p_; }
     int rank() const { return rank_; }
+
+    void Reduce(const void *sendbuff, void *recvbuff, size_t count, DataType dtype, ReduceOpType op,
+                int root, aclrtStream stream) {
+        ScopedAclContext guard(context_.get());
+        CheckHccl(HcclReduce(const_cast<void *>(sendbuff), recvbuff, count, ToHcclDtype(dtype),
+                             ToHcclReduceOp(op), static_cast<uint32_t>(root), handle(), stream),
+                  "HcclReduce");
+        if (rank_ == root && op == ReduceOpType::kAvg && IsFloatingPointDType(dtype)) {
+            ScaleMean(recvbuff, count, dtype, stream);
+        }
+        SynchronizeCollectiveStream(stream, "reduce");
+    }
+
+    void Broadcast(const void *sendbuff, void *recvbuff, size_t count, DataType dtype, int root, aclrtStream stream) {
+        ScopedAclContext guard(context_.get());
+        // HCCL broadcasts in place. Stage the root input when the buffers differ.
+        if (rank_ == root && sendbuff != nullptr && sendbuff != recvbuff) {
+            CopyD2DOnStream(recvbuff, sendbuff, count * kDataTypeToSize.at(dtype), stream);
+        }
+        CheckHccl(HcclBroadcast(recvbuff, count, ToHcclDtype(dtype), static_cast<uint32_t>(root), handle(), stream),
+                  "HcclBroadcast");
+    }
 
     void ScaleMean(void *buffer, size_t count, DataType dtype, aclrtStream stream) {
         CHECK(dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16)
@@ -544,6 +599,86 @@ HcclHandle &GetHcclHandle(const CclComm *comm) {
     return CHECK_NOTNULL(dynamic_cast<const HcclCommunicator *>(comm))->native();
 }
 
+struct PendingRootedCollective {
+    HcclHandle &native;
+    const void *sendbuff;
+    void *recvbuff;
+    size_t count;
+    DataType dtype;
+    int root;
+    aclrtStream stream;
+    std::optional<ReduceOpType> reduce_op;
+
+    void Submit() const {
+        if (reduce_op) {
+            native.Reduce(sendbuff, recvbuff, count, dtype, *reduce_op, root, stream);
+        } else {
+            native.Broadcast(sendbuff, recvbuff, count, dtype, root, stream);
+        }
+    }
+};
+
+thread_local std::vector<PendingRootedCollective> g_pending_rooted_collectives;
+
+void SubmitOrEnqueue(PendingRootedCollective op) {
+    // CANN 9.2.0 grouped replay can corrupt Reduce parameters or hang Broadcast.
+    if (g_hccl_group_depth > 0) {
+        g_pending_rooted_collectives.push_back(op);
+    } else {
+        op.Submit();
+    }
+}
+
+void SubmitPendingRootedCollectives(const std::vector<PendingRootedCollective> &pending) {
+    std::map<HcclComm, std::vector<const PendingRootedCollective *>> by_comm;
+    for (const auto &op : pending) {
+        by_comm[op.native.handle()].push_back(&op);
+    }
+    const auto submit = [](const auto &ops) {
+        for (const auto *op : ops) {
+            op->Submit();
+        }
+    };
+    if (by_comm.size() == 1) {
+        submit(by_comm.begin()->second);
+        return;
+    }
+
+    // Standalone HCCL calls can rendezvous during submission. Start all ranks
+    // together, and cancel before submission if a worker cannot be created.
+    std::promise<bool> start;
+    const auto ready = start.get_future().share();
+    std::vector<std::exception_ptr> errors(by_comm.size());
+    std::vector<std::jthread> workers;
+    workers.reserve(by_comm.size());
+    try {
+        for (const auto &[comm, ops] : by_comm) {
+            auto &error = errors[workers.size()];
+            workers.emplace_back([&, ops = &ops] {
+                if (ready.get()) {
+                    try {
+                        submit(*ops);
+                    } catch (...) {
+                        error = std::current_exception();
+                    }
+                }
+            });
+        }
+    } catch (...) {
+        start.set_value(false);
+        throw;
+    }
+    start.set_value(true);
+    for (auto &worker : workers) {
+        worker.join();
+    }
+    for (const auto &error : errors) {
+        if (error) {
+            std::rethrow_exception(error);
+        }
+    }
+}
+
 class HcclImpl final : public CclImpl {
 public:
     Device::DeviceType Type() const override { return Device::DeviceType::kPrivateUse1; }
@@ -558,7 +693,20 @@ public:
         CHECK_GT(g_hccl_group_depth, 0);
         --g_hccl_group_depth;
         CheckHccl(HcclGroupEnd(), "HcclGroupEnd");
-        if (g_hccl_group_depth == 0 && !g_pending_local_recvs.empty()) {
+        if (g_hccl_group_depth != 0) {
+            return;
+        }
+        if (!g_pending_rooted_collectives.empty()) {
+            auto pending = std::exchange(g_pending_rooted_collectives, {});
+            try {
+                SubmitPendingRootedCollectives(pending);
+            } catch (const std::exception &error) {
+                LOG(FATAL) << "Failed to submit grouped Ascend collectives: " << error.what();
+            } catch (...) {
+                LOG(FATAL) << "Failed to submit grouped Ascend collectives";
+            }
+        }
+        if (!g_pending_local_recvs.empty()) {
             auto pending = std::move(g_pending_local_recvs);
             g_pending_local_recvs.clear();
             for (const auto &op : pending) {
@@ -679,26 +827,24 @@ public:
         SynchronizeCollectiveStream(acl_stream, "ar");
     }
 
+    void Reduce(const void *sendbuff, void *recvbuff, size_t count, DataType dtype, ReduceOpType reduce_op,
+                int root, const CclComm *comm, Stream *stream) const override {
+        if (count == 0) {
+            return;
+        }
+        CHECK_GE(root, 0);
+        SubmitOrEnqueue({GetHcclHandle(comm), sendbuff, recvbuff, count, dtype, root, GetAclStream(stream),
+                         reduce_op});
+    }
+
     void Broadcast(const void *sendbuff, void *recvbuff, size_t count, DataType dtype, int root,
                    const CclComm *comm, Stream *stream) const override {
         if (count == 0) {
             return;
         }
         CHECK_GE(root, 0);
-        const auto root_rank = static_cast<uint32_t>(root);
-        const auto hccl_dtype = ToHcclDtype(dtype);
-        const auto hccl_comm = GetHcclHandle(comm).handle();
-        const auto acl_stream = GetAclStream(stream);
-        // HCCL broadcasts in place. Stage a separate root input into its output when needed.
-        if (sendbuff != nullptr && sendbuff != recvbuff) {
-            uint32_t rank = 0;
-            CheckHccl(HcclGetRankId(hccl_comm, &rank), "HcclGetRankId");
-            if (rank == root_rank) {
-                const auto bytes = count * kDataTypeToSize.at(dtype);
-                CopyD2DOnStream(recvbuff, sendbuff, bytes, acl_stream);
-            }
-        }
-        CheckHccl(HcclBroadcast(recvbuff, count, hccl_dtype, root_rank, hccl_comm, acl_stream), "HcclBroadcast");
+        SubmitOrEnqueue({GetHcclHandle(comm), sendbuff, recvbuff, count, dtype, root, GetAclStream(stream),
+                         std::nullopt});
     }
 
     void AllGather(const void *sendbuff, void *recvbuff, size_t count, DataType dtype, const CclComm *comm,

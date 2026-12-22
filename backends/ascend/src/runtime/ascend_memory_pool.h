@@ -32,10 +32,14 @@ public:
     void ResetHighWatermarks(Device device) const;
     std::pair<size_t, size_t> GetPeakMB(Device device) const;
 
+    size_t ReclaimFreeBlocks(Device device);
     void ReleaseAll();
 
 private:
     std::unique_ptr<detail::AscendMemoryPoolState> impl_;
 };
+
+// Reclaims cached blocks from the allocator used by Ascend tensors and returns released bytes.
+size_t ReclaimAscendMemoryPool(Device device);
 
 } // namespace infini_train::core::ascend

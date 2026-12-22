@@ -5,7 +5,6 @@
 
 #include "aclnnop/aclnn_eq_scalar.h"
 #include "aclnnop/aclnn_ge_scalar.h"
-#include "aclnnop/aclnn_logical_or.h"
 #include "aclnnop/aclnn_lt_scalar.h"
 #include "aclnnop/aclnn_masked_fill_scalar.h"
 
@@ -44,23 +43,6 @@ std::shared_ptr<Tensor> LtScalarForward(const std::shared_ptr<Tensor> &input, fl
 std::shared_ptr<Tensor> GeScalarForward(const std::shared_ptr<Tensor> &input, float scalar) {
     auto mask = CompareScalar<aclnnGeScalarGetWorkspaceSize, aclnnGeScalar>(*input, scalar, DataType::kBOOL);
     return CastIfNeeded(mask, input->Dtype());
-}
-
-std::shared_ptr<Tensor> OrForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
-    CHECK(a->GetDevice() == b->GetDevice() && a->Dtype() == b->Dtype() && a->Dims() == b->Dims());
-    auto result = std::make_shared<Tensor>(a->Dims(), DataType::kBOOL, a->GetDevice());
-    if (result->NumElements() != 0) {
-        auto lhs = DescribeContiguousTensor(*a);
-        auto rhs = DescribeContiguousTensor(*b);
-        auto out = DescribeContiguousTensor(*result);
-        RunOperator(a->GetDevice(),
-                    [&](uint64_t *size, aclOpExecutor **executor) {
-                        return aclnnLogicalOrGetWorkspaceSize(lhs.get(), rhs.get(), out.get(), size, executor);
-                    },
-                    aclnnLogicalOr);
-    }
-    // Upstream comparison and logical kernels expose numeric masks.
-    return CastIfNeeded(result, a->Dtype());
 }
 
 std::shared_ptr<Tensor> EqualsScalarForward(const std::shared_ptr<Tensor> &input, float scalar) {
@@ -130,7 +112,6 @@ std::shared_ptr<Tensor> MaskBackward(const std::shared_ptr<Tensor> &grad_output,
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, EqualsScalarForward, EqualsScalarForward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, LtScalarForward, LtScalarForward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, GeScalarForward, GeScalarForward)
-REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, OrForward, OrForward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, MaskForward, MaskForward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, MaskBackward, MaskBackward)
 

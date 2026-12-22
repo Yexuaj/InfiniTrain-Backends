@@ -21,6 +21,7 @@ function(add_ascend_model_example model_name)
   )
   target_link_libraries(${target_name} PRIVATE InfiniTrain::Backend::AscendExecutable)
   set_target_properties(${target_name} PROPERTIES
+    OUTPUT_NAME "${model_name}"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
   )
 endfunction()

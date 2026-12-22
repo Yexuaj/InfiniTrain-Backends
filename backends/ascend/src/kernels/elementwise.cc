@@ -18,6 +18,7 @@
 #include "aclnnop/aclnn_le_tensor.h"
 #include "aclnnop/aclnn_log.h"
 #include "aclnnop/aclnn_logical_and.h"
+#include "aclnnop/aclnn_logical_or.h"
 #include "aclnnop/aclnn_lt_tensor.h"
 #include "aclnnop/aclnn_mul.h"
 #include "aclnnop/aclnn_neg.h"
@@ -147,6 +148,10 @@ std::shared_ptr<Tensor> GeForward(const std::shared_ptr<Tensor> &a, const std::s
 std::shared_ptr<Tensor> AndForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
     // The numeric ACLNN path implements nonzero truth, including NaN and infinities.
     return CompareTensors<aclnnLogicalAndGetWorkspaceSize, aclnnLogicalAnd>("AndForward", a, b);
+}
+
+std::shared_ptr<Tensor> OrForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+    return CompareTensors<aclnnLogicalOrGetWorkspaceSize, aclnnLogicalOr>("OrForward", a, b);
 }
 
 template <auto Prepare, auto Launch>
@@ -704,6 +709,7 @@ REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, GtForward, GtForward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, GtScalarForward, GtScalarForward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, GeForward, GeForward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, AndForward, AndForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, OrForward, OrForward)
 
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, AddForward, AddForward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, AddBackward, AddBackward)

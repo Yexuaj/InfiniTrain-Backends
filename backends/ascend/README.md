@@ -16,6 +16,8 @@ in FP32 and BF16 autocast.
   `max(4 KiB, 2 * requested bytes)`. Larger blocks stay available for later
   requests. New allocations try huge pages first, then normal pages. On OOM
   the pool synchronizes the device, frees cached blocks and retries once.
+  Mailbox staging allocations also reclaim cached pool blocks and idle staging
+  buffers before retrying.
   `GetMemPoolPeakMB` reports peak live and reserved capacity in MiB, excluding
   CANN's internal allocations.
 - **Operators.** Training uses elementwise operations, matmul, linear, layer
@@ -35,13 +37,17 @@ in FP32 and BF16 autocast.
     their parameter dtype.
   - `TrilForward`, `TrilBackward`, `TriuForward` and `TriuBackward` support FP32
     and BF16 matrices and batches.
-  - `EqualsForward`, `Lt`, `Le`, `Gt`, `Ge` and `And` broadcast the right operand
+  - `EqualsForward`, `Lt`, `Le`, `Gt`, `Ge`, `And` and `Or` broadcast the right operand
     to the left shape and return numeric zeros and ones in the promoted dtype
     (FP32, BF16 or INT64). `LeScalar` and `GtScalar` preserve the input dtype.
 - **Optimizers.** SGD and Adam support training with FP32 master weights
   under BF16 autocast. Adam uses fused ACLNN AdamW with zero weight decay.
 - **Distributed training.** `HcclImpl` supports FP32 and BF16 `AllReduce`,
-  `Broadcast`, `AllGather` and `ReduceScatter` in one or multiple processes.
+  `Broadcast`, `Reduce`, `AllGather` and `ReduceScatter` in one or multiple processes.
+  Differentiable broadcast reduces replica gradients to the source rank.
+  Grouped `Broadcast` and `Reduce` submit standalone HCCL calls in communicator
+  order after the group closes. This avoids a CANN 9.2.0 broadcast hang and
+  corruption of reduction parameters during grouped replay.
   In one process, standalone `Send`/`Recv` and grouped `BatchSendRecv` share
   `LocalP2PMailbox`. Use grouped calls when both peers receive first.
   Separate processes use native HCCL point-to-point communication. GPT-2
@@ -59,7 +65,7 @@ git submodule update --init --recursive
 source /usr/local/Ascend/cann-9.2.0/set_env.sh
 cmake -S . -B build-ascend -G Ninja \
   -DINFINITRAIN_BACKEND=ascend -DINFINITRAIN_BACKENDS_BUILD_EXAMPLES=ON \
-  -DBUILD_TEST=OFF -DCMAKE_BUILD_TYPE=Release
+  -DBUILD_TEST=OFF -DINFINITRAIN_ASCEND_BUILD_SMOKE=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build-ascend --target ascend_smoke ascend_mnist_smoke \
   ascend_gpt2 ascend_llama3 ascend_qwen3 ascend_mixtral infini_run
 ```
@@ -67,6 +73,22 @@ cmake --build build-ascend --target ascend_smoke ascend_mnist_smoke \
 CMake finds ACL, ACLNN, HCCL and `libhcomm` under `ASCEND_HOME_PATH`.
 Override the toolkit with `-DCANN_PATH=/path/to/cann` or set `CC` and `CXX`
 before configuring to select a different host compiler.
+
+With `BUILD_TEST=ON`, the build includes the shared PrivateUse1 GTest suites
+and enables the standalone smoke targets by default. Build the test targets and
+run CTest with one idle physical NPU visible.
+
+```bash
+cmake -S . -B build-ascend -DBUILD_TEST=ON
+cmake --build build-ascend
+npu-smi info
+ASCEND_RT_VISIBLE_DEVICES=0 ctest --test-dir build-ascend --output-on-failure
+```
+
+For a minimal backend build, configure with `BUILD_TEST=OFF` and
+`INFINITRAIN_BACKENDS_BUILD_EXAMPLES=OFF`. Set
+`INFINITRAIN_ASCEND_BUILD_SMOKE=OFF` if reusing a build directory that previously
+enabled smoke tests.
 
 ## Smoke tests
 
@@ -119,9 +141,10 @@ ASCEND_RT_VISIBLE_DEVICES=0 "$smoke" --transformer-rope
 
 ## Models
 
-The single-NPU examples are `ascend_gpt2`, `ascend_llama3`, `ascend_qwen3`
-and `ascend_mixtral`. Run each binary from `build-ascend/` with `--device ascend`
-or use `--help` for its model and dataset flags.
+The CMake targets `ascend_gpt2`, `ascend_llama3`, `ascend_qwen3` and
+`ascend_mixtral` produce `./gpt2`, `./llama3`, `./qwen3` and `./mixtral`
+in `build-ascend/`, matching the upstream model runner. Use `--device ascend`
+or use `--help` for model and dataset flags.
 
 ### Train GPT-2
 
@@ -135,10 +158,10 @@ args=(--device ascend --input_bin "$data/tiny_shakespeare_train.bin"
       --llmc_filepath "$data/gpt2_124M.bin" --batch_size 1 --sequence_length 8
       --total_batch_size 16 --num_iteration 2 --freq_generate_txt 100)
 npu-smi info
-ASCEND_RT_VISIBLE_DEVICES=0 build-ascend/ascend_gpt2 "${args[@]}" \
+ASCEND_RT_VISIBLE_DEVICES=0 build-ascend/gpt2 "${args[@]}" \
   --nthread_per_process 1 --dtype float32
 npu-smi info
-ASCEND_RT_VISIBLE_DEVICES=0,1 build-ascend/ascend_gpt2 "${args[@]}" \
+ASCEND_RT_VISIBLE_DEVICES=0,1 build-ascend/gpt2 "${args[@]}" \
   --nthread_per_process 2 --pipeline_parallel 2 --virtual_pipeline_parallel 1 --dtype bfloat16
 ```
 
@@ -149,8 +172,8 @@ ASCEND_RT_VISIBLE_DEVICES=0,1 build-ascend/ascend_gpt2 "${args[@]}" \
   `FALSE` disable serialization.
 - `INFINI_ASCEND_SYNC_COLLECTIVES` is unset by default. To synchronize the
   stream after selected operations, use a comma-separated list of `ar`
-  (AllReduce), `ag` (AllGather), `rs` (ReduceScatter) and `pp` (point-to-point),
-  for example `ar,rs`. Use `all` alone to enable all four.
+  (AllReduce), `ag` (AllGather), `rs` (ReduceScatter), `reduce` (Reduce) and
+  `pp` (point-to-point). Use `all` to enable synchronization for every operation.
 
 ## Known Limitations / Deferred Follow-Ups
 
@@ -159,6 +182,9 @@ ASCEND_RT_VISIBLE_DEVICES=0,1 build-ascend/ascend_gpt2 "${args[@]}" \
   device is a performance follow-up after PR #1.
 - Embedding requires FP32 weights, matching GPT-2 autocast master weights.
   BF16 and FP16 embedding weights are deferred to Phase 3 model operator coverage.
+- The pinned shared transformer suite passes uninitialized token IDs to
+  `TransformerModuleTest.Embedding`. On CANN 9.2.0 the resulting
+  `GatherV2` device fault can surface at stream synchronization in the next test.
 - `ascend_mnist_smoke` uses synthetic data. A full MNIST example still needs
   the upstream `example/mnist/main.cc` and `example/mnist/dataset.cc`.
 - Fusing the four derivative operations in `RsqrtBackward` is deferred to
